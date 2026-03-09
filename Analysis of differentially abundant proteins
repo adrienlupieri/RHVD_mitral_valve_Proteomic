@@ -1,0 +1,473 @@
+## ============================================================
+##  MS-Based Proteomics – Differential Abundance Analysis
+##  Dataset : AL_RHVD_Normalized_renamed.csv
+##  Metadata: ClinicalTraits_CT_RHVD.csv
+##  Sections: 1) Setup  2) Data Loading & Prep
+##            3) QC     4) PCA   5) Volcano Plot
+## ============================================================
+
+# ── 1. SETUP ─────────────────────────────────────────────────
+
+setwd("")
+
+## Install missing packages (run once)
+required_pkgs <- c(
+  "tidyverse", "limma", "ggplot2", "ggrepel",
+  "pheatmap", "RColorBrewer", "viridis",
+  "factoextra", "FactoMineR", "patchwork",
+  "matrixStats", "scales", "ggpubr"
+)
+new_pkgs <- required_pkgs[!required_pkgs %in% installed.packages()[, "Package"]]
+if (length(new_pkgs)) install.packages(new_pkgs)
+
+## Bioconductor packages
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+bioc_pkgs <- c("limma")
+bioc_new  <- bioc_pkgs[!bioc_pkgs %in% installed.packages()[, "Package"]]
+if (length(bioc_new)) BiocManager::install(bioc_new)
+
+library(tidyverse)
+library(limma)
+library(ggplot2)
+library(ggrepel)
+library(pheatmap)
+library(RColorBrewer)
+library(viridis)
+library(factoextra)
+library(FactoMineR)
+library(patchwork)
+library(matrixStats)
+library(scales)
+library(ggpubr)
+
+
+# ── 2. DATA LOADING & PREPARATION ────────────────────────────
+
+## --- 2a. Load files ---
+prot_raw  <- read.csv("AL_RHVD_Normalized_renamed.csv",
+                      row.names = 1, check.names = FALSE, stringsAsFactors = FALSE)
+meta      <- read.csv("ClinicalTraits_CT_RHVD.csv",
+                      row.names = 1, check.names = FALSE, stringsAsFactors = FALSE)
+
+cat("Proteomics matrix :", nrow(prot_raw), "proteins x", ncol(prot_raw), "samples\n")
+cat("Metadata           :", nrow(meta),     "samples x",  ncol(meta),     "variables\n")
+
+## --- 2b. Align samples (keep only samples present in both) ---
+common_samples <- intersect(colnames(prot_raw), rownames(meta))
+cat("Samples in common  :", length(common_samples), "\n")
+
+prot <- prot_raw[, common_samples]
+meta <- meta[common_samples, ]
+
+## ── FIX: deduplicate column names in meta (tibble >= 3.0.0 requires unique names)
+if (any(duplicated(colnames(meta)))) {
+  cat("⚠ Duplicate column names detected in metadata — auto-renaming.\n")
+  colnames(meta) <- make.unique(colnames(meta), sep = "_dup")
+}
+## Also ensure rownames are preserved as a clean character vector
+meta <- as.data.frame(meta)   # guard against tibble stripping rownames
+
+## set the name of your group column and define which is "case" vs "control"
+GROUP_COL  <- "Group"          # column in meta that defines comparison groups
+CASE_LABEL <- "RHD"           # label for the case / disease group
+CTRL_LABEL <- "Ctl"        # label for the control group
+
+## Create a clean factor for the comparison
+meta$Condition <- factor(meta[[GROUP_COL]],
+                         levels = c(CTRL_LABEL, CASE_LABEL))
+
+## --- 2c. Convert to numeric matrix & log2 (if not already log-transformed) ---
+expr_mat <- as.matrix(prot)
+storage.mode(expr_mat) <- "numeric"
+
+## Check scale – if values are large (>50) assume linear and log2-transform
+if (max(expr_mat, na.rm = TRUE) > 50) {
+  expr_mat <- log2(expr_mat + 1)
+  cat("Data log2-transformed.\n")
+} else {
+  cat("Data already on log scale – no transformation applied.\n")
+}
+
+
+# ── 3. QUALITY CONTROL ───────────────────────────────────────
+
+dir.create("QC_Plots", showWarnings = FALSE)
+
+## --- 3a. Missing value heatmap ---
+missing_pct <- colMeans(is.na(expr_mat)) * 100
+missing_df  <- data.frame(Sample    = names(missing_pct),
+                          Missing   = missing_pct,
+                          Condition = meta$Condition)
+
+p_missing <- ggplot(missing_df, aes(x = reorder(Sample, Missing),
+                                    y = Missing, fill = Condition)) +
+  geom_bar(stat = "identity", width = 0.8) +
+  scale_fill_manual(values = c("#339900", "tomato3")) +
+  labs(title = "Missing Values per Sample",
+       x = "Sample", y = "% Missing") +
+  theme_classic(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7),
+        legend.position = "top")
+
+ggsave("QC_Plots/01_MissingValues.pdf", p_missing, width = 10, height = 5)
+
+## --- 3b. Sample intensity distribution (box plot) ---
+expr_long <- as.data.frame(expr_mat) %>%
+  rownames_to_column("Protein") %>%
+  pivot_longer(-Protein, names_to = "Sample", values_to = "Intensity") %>%
+  left_join(data.frame(Sample    = rownames(meta),
+                       Condition = meta$Condition,
+                       stringsAsFactors = FALSE),
+            by = "Sample")
+
+p_box <- ggplot(expr_long, aes(x = reorder(Sample, Intensity, median, na.rm = TRUE),
+                               y = Intensity, fill = Condition)) +
+  geom_boxplot(outlier.size = 0.3, outlier.alpha = 0.4) +
+  scale_fill_manual(values = c("#339900", "tomato3")) +
+  labs(title = "Protein Intensity Distribution per Sample",
+       x = "Sample", y = "log2 Intensity") +
+  theme_classic(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7),
+        legend.position = "top")
+
+ggsave("QC_Plots/02_IntensityDistribution.pdf", p_box, width = 12, height = 6)
+
+## --- 3c. Density plot ---
+p_density <- ggplot(expr_long, aes(x = Intensity, colour = Condition, group = Sample)) +
+  geom_density(alpha = 0.4, size = 0.4) +
+  scale_colour_manual(values = c("#339900", "tomato3")) +
+  labs(title = "Intensity Density per Sample",
+       x = "log2 Intensity", y = "Density") +
+  theme_classic(base_size = 12) +
+  theme(legend.position = "top")
+
+ggsave("QC_Plots/03_DensityPlot.pdf", p_density, width = 8, height = 5)
+
+## --- 3d. Sample correlation heatmap ---
+expr_complete <- expr_mat[complete.cases(expr_mat), ]
+cor_mat       <- cor(expr_complete, use = "pairwise.complete.obs", method = "pearson")
+
+annotation_col <- data.frame(Condition = meta$Condition,
+                             row.names = rownames(meta))
+ann_colors     <- list(Condition = c("#339900", "tomato3") |>
+                         setNames(c(CTRL_LABEL, CASE_LABEL)))
+
+pdf("QC_Plots/04_SampleCorrelationHeatmap.pdf", width = 9, height = 8)
+pheatmap(cor_mat,
+         annotation_col  = annotation_col,
+         annotation_colors = ann_colors,
+         color           = colorRampPalette(c("white","#4393C3","#08306B"))(100),
+         breaks          = seq(0.7, 1, length.out = 101),
+         clustering_distance_rows = "euclidean",
+         clustering_distance_cols = "euclidean",
+         fontsize         = 8,
+         main             = "Sample Pearson Correlation")
+dev.off()
+
+cat("QC plots saved to QC_Plots/\n")
+
+
+# ── 4. PCA ───────────────────────────────────────────────────
+
+dir.create("PCA_Plots", showWarnings = FALSE)
+
+## Impute remaining NAs with row median for PCA (or remove)
+expr_pca <- expr_mat
+for (i in seq_len(nrow(expr_pca))) {
+  nas <- is.na(expr_pca[i, ])
+  if (any(nas)) expr_pca[i, nas] <- median(expr_pca[i, !nas], na.rm = TRUE)
+}
+## Remove proteins with zero variance
+expr_pca <- expr_pca[rowVars(expr_pca) > 0, ]
+
+## Run PCA on transposed matrix (samples as rows)
+pca_res <- PCA(t(expr_pca), scale.unit = TRUE, graph = FALSE, ncp = 10)
+
+## Safe join: only bring in Condition to avoid residual duplicate-column issues
+meta_minimal <- data.frame(Sample    = rownames(meta),
+                           Condition = meta$Condition,
+                           stringsAsFactors = FALSE)
+
+pca_scores <- as.data.frame(pca_res$ind$coord) %>%
+  rownames_to_column("Sample") %>%
+  left_join(meta_minimal, by = "Sample")
+
+var_pct <- round(pca_res$eig[, 2], 1)   # % variance explained per PC
+
+## --- 4a. PC1 vs PC2 ---
+p_pca12 <- ggplot(pca_scores, aes(x = Dim.1, y = Dim.2,
+                                  colour = Condition)) +
+  geom_point(size = 4, alpha = 0.85) +
+  scale_colour_manual(values = c("#339900", "tomato3")) +
+  stat_ellipse(aes(group = Condition), type = "norm", linetype = 2) +
+  labs(title  = "PCA – PC1 vs PC2",
+       x      = paste0("PC1 (", var_pct[1], "%)"),
+       y      = paste0("PC2 (", var_pct[2], "%)")) +
+  theme_classic(base_size = 13) +
+  theme(legend.position = "top")
+
+ggsave("PCA_Plots/01_PCA_PC1vsPC2.pdf", p_pca12, width = 6, height = 5.5)
+
+## --- 4b. PC1 vs PC3 ---
+p_pca13 <- ggplot(pca_scores, aes(x = Dim.1, y = Dim.3,
+                                  colour = Condition)) +
+  geom_point(size = 4, alpha = 0.85) +
+  scale_colour_manual(values = c("#339900", "tomato3")) +
+  stat_ellipse(aes(group = Condition), type = "norm", linetype = 2) +
+  labs(title  = "PCA – PC1 vs PC3",
+       x      = paste0("PC1 (", var_pct[1], "%)"),
+       y      = paste0("PC3 (", var_pct[3], "%)")) +
+  theme_classic(base_size = 13) +
+  theme(legend.position = "top")
+
+ggsave("PCA_Plots/02_PCA_PC1vsPC3.pdf", p_pca13, width = 6, height = 5.5)
+
+## --- 4c. Scree plot ---
+scree_df <- data.frame(PC      = paste0("PC", 1:10),
+                       VarExpl = var_pct[1:10]) %>%
+  mutate(PC = factor(PC, levels = PC))
+
+p_scree <- ggplot(scree_df, aes(x = PC, y = VarExpl)) +
+  geom_col(fill = "steelblue3") +
+  geom_line(aes(group = 1), colour = "grey40") +
+  geom_point(size = 3, colour = "grey30") +
+  labs(title = "Scree Plot", x = NULL, y = "Variance Explained (%)") +
+  theme_classic(base_size = 13)
+
+ggsave("PCA_Plots/03_ScreePlot.pdf", p_scree, width = 7, height = 4)
+
+## --- 4d. Top 20 protein contributors (loadings) ---
+loadings <- as.data.frame(pca_res$var$coord) %>%
+  rownames_to_column("Protein") %>%
+  mutate(PC1_abs = abs(Dim.1)) %>%
+  arrange(desc(PC1_abs)) %>%
+  slice_head(n = 50)
+
+p_load <- ggplot(loadings, aes(x = reorder(Protein, Dim.1), y = Dim.1,
+                               fill = Dim.1 > 0)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c("tomato3", "#339900"), guide = "none") +
+  labs(title = "Top 20 PC1 Protein Loadings",
+       x = NULL, y = "PC1 Loading") +
+  theme_classic(base_size = 12)
+
+ggsave("PCA_Plots/04_PC1_Loadings.pdf", p_load, width = 7, height = 7)
+
+cat("PCA plots saved to PCA_Plots/\n")
+
+
+# ── 5. DIFFERENTIAL ABUNDANCE – limma ───────────────────────
+
+dir.create("DAP_Results", showWarnings = FALSE)
+
+## --- DIAGNOSTIC: inspect what is actually in the metadata group column ---
+cat("\n--- GROUP COLUMN DIAGNOSTICS ---\n")
+cat("GROUP_COL =", GROUP_COL, "\n")
+cat("Column exists in meta?", GROUP_COL %in% colnames(meta), "\n")
+cat("Unique values in meta[[GROUP_COL]]:\n")
+print(table(meta[[GROUP_COL]], useNA = "always"))
+cat("Current CASE_LABEL =", CASE_LABEL, "| CTRL_LABEL =", CTRL_LABEL, "\n")
+cat("--- END DIAGNOSTICS ---\n\n")
+
+## !! After running once, read the output above and update CASE_LABEL / CTRL_LABEL
+## to exactly match the values printed in the table. Then re-run from Section 2.
+## Example: if the table shows "RHD" and "Control", set:
+##   CASE_LABEL <- "RHD"
+##   CTRL_LABEL <- "Control"
+
+## Rebuild Condition factor using the (now verified) labels
+meta$Condition <- factor(meta[[GROUP_COL]],
+                         levels = c(CTRL_LABEL, CASE_LABEL))
+cat("Condition factor table (NA = label mismatch):\n")
+print(table(meta$Condition, useNA = "always"))
+
+## --- 5a. Build design matrix ---
+## Align samples: expr_mat columns vs meta rows
+shared <- intersect(colnames(expr_mat), rownames(meta))
+expr_mat  <- expr_mat[, shared]
+meta      <- meta[shared, ]
+stopifnot(all(colnames(expr_mat) == rownames(meta)))
+
+## Drop any samples whose Condition is NA
+valid_samples <- !is.na(meta$Condition)
+expr_model    <- expr_mat[, valid_samples]
+meta_model    <- droplevels(meta[valid_samples, ])
+cat("\nSamples used in model:", ncol(expr_model),
+    " | Groups:", "\n")
+print(table(meta_model$Condition))
+
+## Auto-detect contrast labels from factor levels (robust to label changes)
+lvls       <- levels(meta_model$Condition)   # [1] = control, [2] = case
+ctrl_lvl   <- lvls[1]
+case_lvl   <- lvls[2]
+contrast_name <- paste0(make.names(case_lvl), "_vs_", make.names(ctrl_lvl))
+cat("Contrast:", contrast_name, "(", case_lvl, "-", ctrl_lvl, ")\n")
+
+design <- model.matrix(~ 0 + meta_model$Condition)
+colnames(design) <- lvls
+
+## Contrast: CASE vs CONTROL (built dynamically from actual level names)
+contrast_formula        <- setNames(list(c(-1, 1)), contrast_name)
+contrast_mat            <- makeContrasts(
+  contrasts = paste0(make.names(case_lvl), " - ", make.names(ctrl_lvl)),
+  levels    = design
+)
+colnames(contrast_mat) <- contrast_name
+
+## --- 5b. Filter proteins by completeness per group ---
+is_ctrl  <- meta_model$Condition == ctrl_lvl
+is_case  <- meta_model$Condition == case_lvl
+
+keep <- rowSums(!is.na(expr_model[, is_ctrl, drop = FALSE])) >=
+          ceiling(sum(is_ctrl) * 0.5) &
+        rowSums(!is.na(expr_model[, is_case, drop = FALSE])) >=
+          ceiling(sum(is_case) * 0.5)
+cat("Proteins passing 50% completeness filter:", sum(keep), "\n")
+
+expr_filt <- expr_model[keep, ]
+
+fit  <- lmFit(expr_filt, design)
+fit2 <- contrasts.fit(fit, contrast_mat)
+fit2 <- eBayes(fit2, trend = TRUE, robust = TRUE)
+
+## --- 5c. Extract results ---
+res <- topTable(fit2, coef = contrast_name,
+                number = Inf, adjust.method = "BH", sort.by = "P")
+res <- rownames_to_column(res, "Protein")
+
+## Write full results table
+write.csv(res, paste0("DAP_Results/DAP_", contrast_name, "_limma.csv"), row.names = FALSE)
+cat("Full DAP results saved.\n")
+
+## Summary
+sig_up   <- sum(res$adj.P.Val < 0.05 & res$logFC >  1, na.rm = TRUE)
+sig_down <- sum(res$adj.P.Val < 0.05 & res$logFC < -1, na.rm = TRUE)
+cat(sprintf("Significant (FDR<0.05, |logFC|>1): %d up, %d down\n", sig_up, sig_down))
+
+
+# ── 6. VOLCANO PLOT ──────────────────────────────────────────
+
+## Thresholds (adjust as needed)
+FC_THRESH  <- 0       # |log2FC| cut-off
+FDR_THRESH <- 0.05    # adjusted p-value cut-off
+TOP_N      <- 50      # number of proteins to label
+
+## Classify proteins
+res_vol <- res %>%
+  mutate(
+    Significance = case_when(
+      adj.P.Val < FDR_THRESH & logFC >  FC_THRESH ~ "Up",
+      adj.P.Val < FDR_THRESH & logFC < -FC_THRESH ~ "Down",
+      TRUE                                          ~ "NS"
+    ),
+    neg_log10_FDR = -log10(adj.P.Val)
+  )
+
+## Select top proteins to label (by FDR, within sig.)
+top_labels <- res_vol %>%
+  filter(Significance != "NS") %>%
+  arrange(adj.P.Val) %>%
+  slice_head(n = TOP_N)
+
+## Count per category for subtitle
+n_up   <- sum(res_vol$Significance == "Up")
+n_down <- sum(res_vol$Significance == "Down")
+
+p_volcano <- ggplot(res_vol, aes(x = logFC, y = neg_log10_FDR, colour = Significance)) +
+  # Non-significant layer first
+  geom_point(data = filter(res_vol, Significance == "NS"),
+             size = 1.2, alpha = 0.35, colour = "grey70") +
+  # Significant points on top
+  geom_point(data = filter(res_vol, Significance != "NS"),
+             size = 2, alpha = 0.85) +
+  # Reference lines
+  geom_vline(xintercept = c(-FC_THRESH, FC_THRESH),
+             linetype = "dashed", colour = "grey40", linewidth = 0.5) +
+  geom_hline(yintercept = -log10(FDR_THRESH),
+             linetype = "dashed", colour = "grey40", linewidth = 0.5) +
+  # Labels
+  geom_text_repel(data = top_labels,
+                  aes(label = Protein),
+                  size = 2.8, max.overlaps = 25,
+                  segment.size = 0.3, segment.alpha = 0.6,
+                  box.padding = 0.4, show.legend = FALSE) +
+  scale_colour_manual(
+    values = c("Up" = "#D7301F", "Down" = "#339900", "NS" = "grey70"),
+    labels = c(paste0("Up (n=",   n_up,   ")"),
+               paste0("Down (n=", n_down, ")"),
+               "Not significant")
+  ) +
+  scale_x_continuous(
+    limits = c(-max(abs(res_vol$logFC), na.rm = TRUE) - 0.5,
+                max(abs(res_vol$logFC), na.rm = TRUE) + 0.5)
+  ) +
+  labs(
+    title    = paste0("Differential Abundant Proteins: ", case_lvl, " vs ", ctrl_lvl),
+    subtitle = paste0("FDR < ", FDR_THRESH, "  |  |log2FC| > ", FC_THRESH),
+    x        = expression(log[2]~Fold~Change),
+    y        = expression(-log[10]~(FDR)),
+    colour   = NULL
+  ) +
+  theme_classic(base_size = 13) +
+  theme(
+    legend.position  = "top",
+    legend.text      = element_text(size = 11),
+    plot.title       = element_text(face = "bold", size = 14),
+    plot.subtitle    = element_text(size = 11, colour = "grey40"),
+    panel.grid.major = element_line(colour = "grey92", linewidth = 0.3)
+  ) +
+  guides(colour = guide_legend(override.aes = list(size = 3.5)))
+
+ggsave(paste0("DAP_Results/Volcano_", contrast_name, ".pdf"),
+       p_volcano, width = 9, height = 8)
+ggsave(paste0("DAP_Results/Volcano_", contrast_name, ".png"),
+       p_volcano, width = 9, height = 8, dpi = 300)
+
+cat("Volcano plot saved to DAP_Results/\n")
+
+
+# ── 7. BONUS: HEATMAP OF TOP DAPs ───────────────────────────
+
+top_daps <- res_vol %>%
+  filter(Significance != "NS") %>%
+  arrange(adj.P.Val) %>%
+  slice_head(n = 100) %>%
+  pull(Protein)
+
+if (length(top_daps) >= 2) {
+  mat_heat <- expr_mat[top_daps, order(meta$Condition)]
+  ## Z-score rows
+  mat_scaled <- t(scale(t(mat_heat)))
+  
+  ann_heat <- data.frame(Condition = meta$Condition[order(meta$Condition)],
+                         row.names = colnames(mat_scaled))
+  
+  heat_colors <- colorRampPalette(rev(brewer.pal(11, "RdBu")))(100)
+  
+  pdf("DAP_Results/Heatmap_Top50DAPs.pdf", width = 12, height = 12)
+  pheatmap(mat_scaled,
+           annotation_col    = ann_heat,
+           annotation_colors = ann_colors,
+           color             = heat_colors,
+           breaks            = seq(-3, 3, length.out = 101),
+           cluster_cols      = FALSE,
+           show_colnames     = TRUE,
+           fontsize_row      = 7,
+           fontsize_col      = 8,
+           main              = "Top 50 DAPs – Row Z-score")
+  dev.off()
+  cat("Heatmap saved.\n")
+}
+
+
+# ── 8. SESSION INFO ──────────────────────────────────────────
+
+sink("DAP_Results/session_info.txt")
+sessionInfo()
+sink()
+
+cat("\n✅  All analyses complete.\n")
+cat("   QC_Plots/         – quality control figures\n")
+cat("   PCA_Plots/        – PCA figures\n")
+cat("   DAP_Results/      – limma table, volcano, heatmap\n")
