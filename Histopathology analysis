@@ -1,0 +1,255 @@
+#PART1: Correlation
+
+## Load libraries
+## ===============================
+library(Hmisc)
+library(corrplot)
+
+## ===============================
+## Load data
+## ===============================
+data_raw <- read.csv(
+  "/HistoMatrixCF.csv",
+  check.names = FALSE
+)
+
+# Keep numeric columns
+num_data <- data_raw[, sapply(data_raw, is.numeric), drop = FALSE]
+
+# Drop columns that are all NA OR zero-variance (after removing NA)
+keep <- sapply(num_data, function(x) {
+  x2 <- x[!is.na(x)]
+  length(x2) > 1 && sd(x2) > 0
+})
+num_data <- num_data[, keep, drop = FALSE]
+
+## ===============================
+## Subset to selected features (exact names from CSV)
+## ===============================
+selected_features <- c(
+  "Length (um)",
+  "Area (um^2)",
+  "Thickness(um)",
+  "Fibrosis-Intensity",
+  "#Nuclei_Aggregates",
+  "#Neovessels",
+  "#Calcification_Spots"
+)
+
+# Check which features are found
+found   <- selected_features %in% colnames(num_data)
+missing <- selected_features[!found]
+if (length(missing) > 0) {
+  warning("Features NOT found and skipped:\n  ", paste(missing, collapse = "\n  "))
+}
+
+num_sub <- num_data[, selected_features[found], drop = FALSE]
+cat("Features included:", ncol(num_sub), "\n")
+
+# Save original (readable) names, then apply safe unique names for rcorr
+orig_names <- colnames(num_sub)
+safe_names <- make.unique(gsub("[^A-Za-z0-9_]", "_", orig_names))
+colnames(num_sub) <- safe_names
+
+## ===============================
+## Spearman correlation + p-values
+## ===============================
+res     <- rcorr(as.matrix(num_sub), type = "spearman")
+cor_mat <- res$r
+p_mat   <- res$P
+
+# Restore readable names
+colnames(cor_mat) <- rownames(cor_mat) <- orig_names
+colnames(p_mat)   <- rownames(p_mat)   <- orig_names
+
+## ===============================
+## FDR correction
+## ===============================
+p_mat_fdr <- p_mat
+
+ut <- upper.tri(p_mat, diag = FALSE)
+p_mat_fdr[ut] <- p.adjust(p_mat[ut], method = "BH")
+
+p_tmp <- p_mat_fdr
+p_mat_fdr[lower.tri(p_mat_fdr)] <- t(p_tmp)[lower.tri(p_tmp)]
+diag(p_mat_fdr) <- NA
+
+## ===============================
+## Prepare plot-safe matrices
+## ===============================
+p_for_plot   <- p_mat_fdr
+p_for_plot[is.na(p_for_plot)] <- 1
+
+cor_for_plot <- cor_mat
+cor_for_plot[is.na(cor_for_plot)] <- 0
+
+## ===============================
+## Helper: draw the corrplot
+## ===============================
+draw_corrplot <- function() {
+  corrplot(
+    cor_for_plot,
+    method      = "color",
+    type        = "upper",
+    tl.cex      = 1.0,
+    tl.col      = "black",
+    addCoef.col = "black",
+    number.cex  = 0.85,
+    col         = colorRampPalette(c("#2166AC", "white", "#D6604D"))(200),
+    p.mat       = p_for_plot,
+    sig.level   = 0.05,
+    insig       = "blank"
+  )
+}
+
+## ===============================
+## Draw on screen
+## ===============================
+draw_corrplot()
+
+## ===============================
+## Export as PDF
+## ===============================
+pdf("Spearman_corrplot_selected.pdf", width = 6, height = 6)
+draw_corrplot()
+dev.off()
+
+cat("Plot saved to: Spearman_corrplot_selected.pdf\n")
+
+## ===============================
+## Export CSVs
+## ===============================
+write.csv(cor_mat,   "Spearman_correlation_matrix_selected.csv")
+write.csv(p_mat_fdr, "Spearman_pvalues_FDR_selected.csv")
+
+
+#PART2: PCA plot
+
+## Load libraries
+## ===============================
+library(ggplot2)
+library(ggrepel)
+
+## ===============================
+## Load data
+## ===============================
+data_raw <- read.csv(/HistoMatrixCF.csv",
+  check.names = FALSE
+)
+
+GROUP_COL <- "Group"   # update if needed
+
+setwd("~/Partners HealthCare Dropbox/Adrien Lupieri/Proteomics_RHVD/ARTICLE/Rscript/Histopathology")
+
+## ===============================
+## Subset to selected features
+## ===============================
+selected_features <- c(
+  "Length (um)",
+  "Area (um^2)",
+  "Thickness(um)",
+  "Fibrosis-Intensity",
+  "#Nuclei_Aggregates",
+  "#Neovessels",
+  "#Calcification_Spots"
+)
+
+num_sub <- data_raw[, selected_features]
+
+## ===============================
+## Remove rows with any NA and
+## keep Group labels aligned
+## ===============================
+complete_idx  <- complete.cases(num_sub)
+num_sub_clean <- num_sub[complete_idx, ]
+group_clean   <- data_raw[[GROUP_COL]][complete_idx]
+
+cat("Samples used in PCA:", nrow(num_sub_clean), "\n")
+cat("Group breakdown:\n"); print(table(group_clean))
+
+## ===============================
+## PCA
+## ===============================
+pca_res    <- prcomp(num_sub_clean, scale. = TRUE)
+pca_scores <- as.data.frame(pca_res$x)
+pca_scores$Condition <- group_clean
+
+# Variance explained
+var_pct <- round(summary(pca_res)$importance[2, ] * 100, 1)
+
+## ===============================
+## PC1 vs PC2
+## ===============================
+p_pca12 <- ggplot(pca_scores, aes(x = PC1, y = PC2, colour = Condition)) +
+  geom_point(size = 4, alpha = 0.85) +
+  scale_colour_manual(values = c("Ctrl" = "#339900", "Rhd" = "tomato3")) +
+  stat_ellipse(aes(group = Condition), type = "norm", linetype = 2) +
+  labs(title = "PCA \u2013 PC1 vs PC2",
+       x     = paste0("PC1 (", var_pct[1], "%)"),
+       y     = paste0("PC2 (", var_pct[2], "%)")) +
+  theme_classic(base_size = 13) +
+  theme(legend.position = "top")
+
+print(p_pca12)
+ggsave("PCA_PC1vsPC2.pdf", p_pca12, width = 4.5, height = 5)
+
+## ===============================
+## PC1 vs PC3
+## ===============================
+p_pca13 <- ggplot(pca_scores, aes(x = PC1, y = PC3, colour = Condition)) +
+  geom_point(size = 4, alpha = 0.85) +
+  scale_colour_manual(values = c("Ctrl" = "#339900", "Rhd" = "tomato3")) +
+  stat_ellipse(aes(group = Condition), type = "norm", linetype = 2) +
+  labs(title = "PCA \u2013 PC1 vs PC3",
+       x     = paste0("PC1 (", var_pct[1], "%)"),
+       y     = paste0("PC3 (", var_pct[3], "%)")) +
+  theme_classic(base_size = 13) +
+  theme(legend.position = "top")
+
+print(p_pca13)
+ggsave("PCA_PC1vsPC3.pdf", p_pca13, width = 4.5, height = 5)
+
+## ===============================
+## Loading plot (feature contributions)
+## ===============================
+loadings      <- as.data.frame(pca_res$rotation[, 1:2])
+loadings$Feature <- rownames(loadings)
+
+p_load <- ggplot(loadings, aes(x = PC1, y = PC2, label = Feature)) +
+  geom_segment(aes(x = 0, y = 0, xend = PC1, yend = PC2),
+               arrow = arrow(length = unit(0.25, "cm")),
+               colour = "grey40") +
+  geom_text_repel(size = 5, colour = "black", max.overlaps = 20) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey70") +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey70") +
+  labs(title = "PCA Loadings \u2013 PC1 vs PC2",
+       x     = paste0("PC1 (", var_pct[1], "%)"),
+       y     = paste0("PC2 (", var_pct[2], "%)")) +
+  theme_classic(base_size = 13)
+
+print(p_load)
+ggsave("PCA_Loadings.pdf", p_load, width = 4.5, height = 4.5)
+
+## ===============================
+## Scree plot
+## ===============================
+scree_df <- data.frame(
+  PC      = paste0("PC", seq_along(var_pct)),
+  VarPct  = var_pct,
+  CumVar  = cumsum(var_pct)
+)
+scree_df$PC <- factor(scree_df$PC, levels = scree_df$PC)
+
+p_scree <- ggplot(scree_df, aes(x = PC, y = VarPct)) +
+  geom_col(fill = "#4C8FBF", alpha = 0.85) +
+  geom_line(aes(y = CumVar, group = 1), colour = "tomato3", linewidth = 0.8) +
+  geom_point(aes(y = CumVar), colour = "tomato3", size = 2.5) +
+  labs(title = "Scree Plot",
+       x     = NULL,
+       y     = "Variance Explained (%)") +
+  theme_classic(base_size = 13)
+
+print(p_scree)
+ggsave("PCA_Scree.pdf", p_scree, width = 4.5, height = 4)
+
+cat("\nAll PCA plots saved as PDF.\n")
