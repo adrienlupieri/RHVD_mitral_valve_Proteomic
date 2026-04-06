@@ -1,0 +1,32 @@
+# =============================================================================
+# ORA & GSEA on proteins correlated with Mean Gradient
+# Based on linear regression
+# =============================================================================
+setwd("~/LinearReg")
+
+# -----------------------------------------------------------------------------
+# Per-protein association with Mean Transvalvular Gradient
+# -----------------------------------------------------------------------------
+
+# Pearson correlation between each protein and Mean Gradient
+all_cor <- as.numeric(
+  cor(datExpr, datNumTraits$Mean_gradient, use = "p")
+)
+
+# Student’s t-test p-values for correlation coefficients
+all_pval <- as.numeric(
+  corPvalueStudent(matrix(all_cor, nrow = 1), nSamples)
+)
+
+# Multiple testing correction (Benjamini–Hochberg FDR)
+all_fdr <- p.adjust(all_pval, method = "BH")
+
+# Compile results
+cor_df <- data.frame(
+  protein     = names(datExpr),
+  correlation = all_cor,
+  pvalue      = all_pval,
+  FDR         = all_fdr,
+  stringsAsFactors = FALSE
+)
+
