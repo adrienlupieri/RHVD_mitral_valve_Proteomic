@@ -1,0 +1,1134 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+```{r}
+# ============================================================
+# scRNA-seq Analysis: Autoimmune Valvular Carditis (GSE221197)
+# ============================================================
+
+
+# 1. Libraries -----------------------------------------------
+
+library(tidyverse)   # includes ggplot2
+library(Seurat)
+library(patchwork)
+library(SCINA)
+library(cowplot)
+library(harmony)
+
+
+# 2. Paths ---------------------------------------------------
+
+base_dir <- "/gse221197"
+
+paths <- list(
+  AVC3W  = file.path(base_dir, "GSM6855672"),
+  AVC25W = file.path(base_dir, "GSM6855674"),
+  CT3W   = file.path(base_dir, "GSM6855675"),
+  CT25W  = file.path(base_dir, "GSM6855677"),
+  save   = file.path(base_dir, "MV325_f4")
+)
+
+
+# 3. Load Data -----------------------------------------------
+
+AVC3W  <- Read10X(data.dir = paths$AVC3W)
+AVC25W <- Read10X(data.dir = paths$AVC25W)
+CT3W   <- Read10X(data.dir = paths$CT3W)
+CT25W  <- Read10X(data.dir = paths$CT25W)
+
+
+# 4. Create Seurat Object & Metadata -------------------------
+
+# NOTE: cbind order must match metadata assignment order below
+MV325 <- CreateSeuratObject(
+  counts  = cbind(CT3W, CT25W, AVC3W, AVC25W),
+  project = "MV325",
+  min.cells = 1
+)
+
+MV325@meta.data$Sample <- c(
+  rep("CT3W",   ncol(CT3W)),
+  rep("CT25W",  ncol(CT25W)),
+  rep("AVC3W",  ncol(AVC3W)),
+  rep("AVC25W", ncol(AVC25W))
+)
+
+MV325@meta.data$Condition <- c(
+  rep("CT",  ncol(CT3W)),
+  rep("CT",  ncol(CT25W)),
+  rep("AVC", ncol(AVC3W)),
+  rep("AVC", ncol(AVC25W))
+)
+
+MV325@meta.data$Age <- c(
+  rep("3W",  ncol(CT3W)),
+  rep("25W", ncol(CT25W)),
+  rep("3W",  ncol(AVC3W)),
+  rep("25W", ncol(AVC25W))
+)
+
+# Set factor levels
+MV325$Condition <- factor(MV325$Condition, levels = c("CT", "AVC"))
+MV325$Age       <- factor(MV325$Age,       levels = c("3W", "25W"))
+MV325$Sample    <- factor(MV325$Sample,    levels = c("CT3W", "CT25W", "AVC3W", "AVC25W"))
+
+# Cell count summaries
+table(MV325$Sample)
+table(MV325$Condition)
+table(MV325$Age)
+
+# Sample × Age corrplots
+colCorrplot <- colorRampPalette(c("white", "darkblue"))
+
+corrplot::corrplot(
+  table(MV325$Age, MV325$Sample),
+  is.corr = FALSE, method = "number",
+  number.font = 1, number.cex = 0.7,
+  col = colCorrplot(100), col.lim = c(0, 45000),
+  tl.col = "black"
+)
+
+corrplot::corrplot(
+  table(MV325$Age, MV325$Sample),
+  is.corr = FALSE, col = colCorrplot(100),
+  tl.col = "black"
+)
+
+
+# 5. QC Metrics ----------------------------------------------
+
+MV325[["percent.mt"]]    <- PercentageFeatureSet(MV325, pattern = "^mt-")
+MV325$log10GenesPerUMI   <- log10(MV325$nFeature_RNA) / log10(MV325$nCount_RNA)
+
+# QC thresholds (for reference lines)
+qc_thresholds <- list(
+  percent_mt        = 10,
+  nFeature_min      = 300,
+  nFeature_max      = 5000,
+  nCount_min        = 1000,
+  log10GenesPerUMI  = 0.85
+)
+
+# Helper: plot a single QC violin with threshold line(s)
+plot_qc_vln <- function(obj, feature, thresholds, log = FALSE) {
+  p <- VlnPlot(obj, features = feature, group.by = "Sample",
+               ncol = 1, pt.size = 0.1, log = log, raster = FALSE)
+  for (yint in thresholds) {
+    p <- p + geom_hline(yintercept = yint, linetype = "dashed", color = "red")
+  }
+  p
+}
+
+# Pre-filter QC plots
+plot_qc_vln(MV325, "percent.mt",       list(qc_thresholds$percent_mt))
+plot_qc_vln(MV325, "nFeature_RNA",     list(qc_thresholds$nFeature_min, qc_thresholds$nFeature_max))
+plot_qc_vln(MV325, "nCount_RNA",       list(qc_thresholds$nCount_min),  log = TRUE)
+plot_qc_vln(MV325, "log10GenesPerUMI", list(qc_thresholds$log10GenesPerUMI))
+
+
+# 6. Filtering -----------------------------------------------
+
+MV325_f4 <- subset(
+  x      = MV325,
+  subset = percent.mt       < qc_thresholds$percent_mt       &
+           nFeature_RNA     > qc_thresholds$nFeature_min     &
+           nFeature_RNA     < qc_thresholds$nFeature_max     &
+           nCount_RNA       > qc_thresholds$nCount_min       &
+           log10GenesPerUMI > qc_thresholds$log10GenesPerUMI
+)
+
+table(MV325_f4$Sample)
+
+# Post-filter QC plots (pt.size = 0 for cleaner look after filtering)
+plot_qc_vln(MV325_f4, "percent.mt",       list(qc_thresholds$percent_mt))
+plot_qc_vln(MV325_f4, "nFeature_RNA",     list(qc_thresholds$nFeature_min, qc_thresholds$nFeature_max))
+plot_qc_vln(MV325_f4, "nCount_RNA",       list(qc_thresholds$nCount_min),  log = TRUE)
+plot_qc_vln(MV325_f4, "log10GenesPerUMI", list(qc_thresholds$log10GenesPerUMI))
+
+
+# 7. Normalization & Feature Selection -----------------------
+
+MV325_f4 <- NormalizeData(MV325_f4,
+                           normalization.method = "LogNormalize",
+                           scale.factor = 10000)
+
+MV325_f4 <- FindVariableFeatures(MV325_f4,
+                                  selection.method = "vst",
+                                  nfeatures = 2000)
+
+MV325_f4 <- ScaleData(MV325_f4, verbose = FALSE)
+
+
+# 8. Save ----------------------------------------------------
+
+save(MV325_f4, file = paths$save)
+```
+
+```{r}
+# ============================================================
+# scRNA-seq Analysis: Dimensionality Reduction, Clustering,
+#                     Annotation & DEG (GSE221197)
+# ============================================================
+
+
+# 1. Libraries -----------------------------------------------
+
+library(tidyverse)
+library(Seurat)
+library(harmony)
+library(ggalluvial)
+library(patchwork)
+
+select <- dplyr::select  # prevent masking by other packages
+
+
+# 2. Paths ---------------------------------------------------
+
+base_dir  <- "/gse221197"
+out_dir   <- "/AVC_scRNAseq"
+
+paths <- list(
+  all_markers        = file.path(base_dir, "MV325_AllMarkerLFC1PCT03.csv"),
+  condition_markers  = file.path(base_dir, "MV325_ConditionMarker.csv"),
+  late_vs_early      = file.path(base_dir, "MV325_LateAVCvsearlyCTMarker.csv")
+)
+
+# Shared plot dimensions (px / 72 dpi → inches)
+plot_sq <- 400 / 72  # ~5.6 in square
+
+
+# 3. Shared Color Palette ------------------------------------
+
+custom_colors <- c(
+  "#8FD5A6", "#81B622", "#107835", "#107869", "#2d6656",
+  "#4835CA", "#CA4835", "#A28D30", "#C6AD3F", "#6D4906",
+  "#691078", "#781053", "#8b57e9", "#eae315"
+)
+
+# Cell-type display order (used for factors throughout)
+cell_type_levels <- c(
+  "VIC_1", "VIC_2", "VIC_3", "VIC_4", "VIC_5",
+  "MF", "ML", "EC_1", "EC_2", "Melano",
+  "Macro", "Bcell", "Tcell", "Prolif"
+)
+
+
+# 4. PCA -----------------------------------------------------
+
+MV325_f4 <- RunPCA(MV325_f4, features = VariableFeatures(MV325_f4))
+
+DimPlot(MV325_f4, reduction = "pca", pt.size = 1,
+        group.by = "Sample", label = FALSE, raster = TRUE) + NoLegend()
+
+DimPlot(MV325_f4, reduction = "pca", pt.size = 1, cols = "alphabet2",
+        group.by = "Sample", split.by = "Sample",
+        label = FALSE, raster = TRUE) + NoLegend()
+
+ElbowPlot(MV325_f4, ndims = 30, reduction = "pca")
+
+# NOTE: choose dims based on the ElbowPlot above; 1:15 used here
+n_dims <- 1:15
+
+
+# 5. Harmony Integration -------------------------------------
+
+MV325_f4_harmony <- MV325_f4 %>%
+  RunHarmony("Sample", plot_convergence = TRUE, reduction = "pca")
+
+# Inspect harmony embeddings
+harmony_embeddings <- Embeddings(MV325_f4_harmony, "harmony")
+harmony_embeddings[1:5, 1:5]
+
+# Diagnostic plots: pre-harmony PC_1 vs post-harmony elbow
+p_pc1   <- VlnPlot(MV325_f4_harmony, features = "PC_1",
+                   group.by = "seurat_clusters", pt.size = 0)
+p_elbow <- ElbowPlot(MV325_f4_harmony, reduction = "harmony")
+p_pc1 | p_elbow
+
+# Harmony embedding spread by sample
+p_harmony_dim <- DimPlot(MV325_f4_harmony, reduction = "harmony",
+                          pt.size = 0.1, group.by = "Sample")
+p_harmony_vln <- VlnPlot(MV325_f4_harmony, features = "harmony_1",
+                          group.by = "Sample", pt.size = 0)
+p_harmony_dim | p_harmony_vln
+
+
+# 6. UMAP + Clustering (Harmony-corrected) -------------------
+
+# Remove any pre-existing UMAP before recomputing from harmony
+MV325_f4_harmony[["umap"]] <- NULL
+
+MV325_f4_harmony <- MV325_f4_harmony %>%
+  RunUMAP(reduction = "harmony", dims = n_dims) %>%
+  FindNeighbors(reduction = "harmony", dims = n_dims) %>%
+  FindClusters(resolution = 0.3)
+
+DimPlot(MV325_f4_harmony, reduction = "umap", pt.size = 1, raster = TRUE,
+        group.by = "Sample")
+
+DimPlot(MV325_f4_harmony, reduction = "umap", pt.size = 1, raster = TRUE,
+        group.by = "seurat_clusters", label = TRUE, label.size = 6)
+
+DimPlot(MV325_f4_harmony, reduction = "umap", pt.size = 3, raster = TRUE,
+        group.by = "seurat_clusters", split.by = "Sample")
+
+
+# 7. Cluster Marker Discovery --------------------------------
+
+MV325_AllMarkerHigh <- FindAllMarkers(
+  MV325_f4_harmony,
+  logfc.threshold = 0.5,
+  test.use        = "wilcox",
+  min.pct         = 0.3
+)
+write.csv(MV325_AllMarkerHigh, file = paths$all_markers)
+
+
+# 8. Marker DotPlots -----------------------------------------
+
+# Full marker panel (5 markers per cluster)
+markergenes_full <- c(
+  "Dpep1",  "Smoc2",   "Abca8a",  "Gpx3",   "Lpl",
+  "Dkk3",   "Thbs1",   "Tbx20",   "Pdlim3", "Postn",
+  "Pi16",   "Fbln2",   "Nbl1",    "Cd55",   "Ly6a",
+  "C3",     "Tnfaip6", "Ly6c1",   "Fn1",    "Clec3b",
+  "Ndufa4l2","Higd1b", "Pdgfrb",  "Gng11",  "Gucy1a1",
+  "Myl9",   "Tpm2",    "Tagln",   "Acta2",  "Actn1",
+  "Lrrn4",  "Muc16",   "Lrp2",    "Msln",   "Krt19",
+  "Vwf",    "Flt1",    "Cd93",    "Emcn",   "Mmrn2",
+  "Mmrn1",  "Ccl21a",  "Reln",    "Flt4",   "Cldn5",
+  "Kcna1",  "Gfra3",   "Plp1",    "Scn7a",  "Prnp",
+  "Il1b",   "Lyz2",    "Ms4a6c",  "Spi1",   "Cybb",
+  "Ms4a1",  "Igkc",    "Iglc2",   "Cd79a",  "Iglc3",
+  "Cd3g",   "Cd3d",    "Cd3e",    "Trbc2",  "Trbc1",
+  "Hmmr",   "Pbk",     "Ube2c",   "Ccna2",  "Top2a"
+)
+
+# Condensed panel (3 markers per cluster)
+markergenes_condensed <- c(
+  "Dpep1",   "Smoc2",   "Abca8a",
+  "Dkk3",    "Thbs1",   "Tbx20",
+  "Pi16",    "Fbln2",   "Nbl1",
+  "C3",      "Tnfaip6", "Ly6c1",
+  "Ndufa4l2","Higd1b",  "Pdgfrb",
+  "Myl9",    "Tpm2",    "Tagln",
+  "Lrrn4",   "Muc16",   "Lrp2",
+  "Vwf",     "Flt1",    "Cd93",
+  "Mmrn1",   "Ccl21a",  "Reln",
+  "Kcna1",   "Gfra3",   "Plp1",
+  "Il1b",    "Lyz2",    "Ms4a6c",
+  "Ms4a1",   "Igkc",    "Iglc2",
+  "Cd3g",    "Cd3d",    "Cd3e",
+  "Hmmr",    "Pbk",     "Ube2c"
+)
+
+dotplot_theme <- theme(axis.text.x = element_text(size = 10, angle = 90))
+
+DotPlot(MV325_f4_harmony, features = markergenes_full,
+        cols = c("#e5e5e5", "#c90e04")) + dotplot_theme
+
+DotPlot(MV325_f4_harmony, features = markergenes_condensed,
+        cols = c("#e5e5e5", "#c90e04")) + dotplot_theme
+
+
+# 9. Cell Type Annotation ------------------------------------
+
+new_cluster_ids <- c(
+  "VIC_1", "VIC_2", "VIC_3", "MF",    "EC_1", "ML",
+  "VIC_4", "Tcell", "Melano","EC_2",  "Macro","Bcell",
+  "Prolif","VIC_5"
+)
+names(new_cluster_ids) <- levels(MV325_f4_harmony)
+MV325_f4_harmony       <- RenameIdents(MV325_f4_harmony, new_cluster_ids)
+
+# Store annotation in metadata for downstream use
+MV325_f4_harmony$CellType <- factor(
+  Idents(MV325_f4_harmony),
+  levels = cell_type_levels
+)
+
+DimPlot(MV325_f4_harmony, reduction = "umap",
+        label = TRUE, label.size = 5, pt.size = 0.5) + NoLegend()
+
+
+# 10. Cell Composition Barplots ------------------------------
+
+# Build long-format data frame with counts and percentages
+data_for_plot <- as.data.frame(table(
+  Sample    = MV325_f4_harmony$Sample,
+  Condition = MV325_f4_harmony$Condition,
+  CellType  = MV325_f4_harmony$CellType
+)) %>%
+  rename(Count = Freq) %>%
+  group_by(Sample) %>%
+  mutate(Percent_sample = Count / sum(Count) * 100) %>%
+  group_by(Condition) %>%
+  mutate(Percent_condition = Count / sum(Count) * 100) %>%
+  ungroup() %>%
+  mutate(CellType = factor(CellType, levels = cell_type_levels))
+
+celltype_colors <- setNames(custom_colors[seq_along(cell_type_levels)],
+                             cell_type_levels)
+
+# Shared bar plot theme
+bar_theme <- theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# Helper: stacked bar with custom fill
+make_bar <- function(df, x_var, y_var) {
+  ggplot(df, aes(x = .data[[x_var]], y = .data[[y_var]],
+                 fill = factor(CellType, levels = cell_type_levels))) +
+    geom_bar(stat = "identity", position = "stack") +
+    labs(x = x_var, y = y_var, title = NULL) +
+    scale_fill_manual(values = celltype_colors) +
+    bar_theme
+}
+
+p1 <- make_bar(data_for_plot, "Sample",    "Percent_sample")
+p2 <- make_bar(data_for_plot, "Sample",    "Count")
+p3 <- make_bar(data_for_plot, "Condition", "Percent_condition")
+p4 <- make_bar(data_for_plot, "Sample",    "Percent_sample")   # time-split version
+
+# Save all four bar plots
+bar_exports <- list(
+  list(plot = p1, file = "BarPercent_MV325_f4_harmony.pdf",  w = plot_sq, h = plot_sq),
+  list(plot = p2, file = "BarCount_MV325_f4_harmony.pdf",    w = plot_sq, h = plot_sq),
+  list(plot = p3, file = "BarPercent_MV325_Grouped.pdf",     w = 3,       h = 5),
+  list(plot = p4, file = "BarPercent_MV325_TimeSplitted.pdf", w = 4,      h = 5)
+)
+
+for (x in bar_exports) {
+  ggsave(filename = file.path(out_dir, x$file), plot = x$plot,
+         width = x$w, height = x$h, units = "in", device = "pdf")
+}
+
+
+# 11. Alluvial Plot: CT vs AVC -------------------------------
+
+conditions_of_interest <- c("CT", "AVC")
+
+data_alluvial <- data_for_plot %>%
+  filter(Condition %in% conditions_of_interest, Count > 0) %>%
+  group_by(Condition, CellType) %>%
+  summarise(Percent_condition = sum(Percent_condition), .groups = "drop") %>%
+  # Keep only cell types present in BOTH conditions
+  group_by(CellType) %>%
+  filter(n_distinct(Condition) == 2) %>%
+  ungroup() %>%
+  mutate(
+    Condition = factor(Condition, levels = conditions_of_interest),
+    CellType  = factor(CellType,  levels = cell_type_levels)
+  )
+
+p_alluvial <- ggplot(
+  data_alluvial,
+  aes(x        = Condition,
+      y        = Percent_condition,
+      alluvium = CellType,
+      stratum  = CellType,
+      fill     = CellType)
+) +
+  geom_alluvium(alpha = 0.7, curve_type = "sigmoid",
+                color = NA, width = 1/8) +
+  geom_stratum(width = 1/2, color = "white", linewidth = 0.3) +
+  scale_fill_manual(values = celltype_colors) +
+  scale_x_discrete(expand = c(0.15, 0.15)) +
+  labs(title = "Cell Type Composition: CT vs AVC",
+       x = "Condition", y = "Percent (%)") +
+  theme_minimal(base_size = 13) +
+  theme(
+    axis.text.x      = element_text(face = "bold", size = 11),
+    axis.text.y      = element_text(size = 9),
+    panel.grid       = element_blank(),
+    legend.position  = "none",
+    plot.title       = element_text(hjust = 0.5, face = "bold")
+  )
+
+p_alluvial
+
+ggsave(file.path(out_dir, "alluvial_CT_vs_AVC.pdf"),
+       plot = p_alluvial, width = 3, height = 10,
+       units = "in", device = "pdf")
+
+
+# 12. Differential Expression Analysis ----------------------
+
+# 12a. AVC vs CT (all cells pooled)
+MV325_f4_harmony_c   <- SetIdent(MV325_f4_harmony, value = "Condition")
+MV325_ConditionMarker <- FindMarkers(
+  MV325_f4_harmony_c,
+  ident.1         = "AVC",
+  ident.2         = "CT",
+  logfc.threshold = 0,
+  only.pos        = FALSE
+)
+write.csv(MV325_ConditionMarker, file = paths$condition_markers)
+
+# 12b. Late AVC (25W) vs Early CT (3W)
+MV325_f4_harmony_s        <- SetIdent(MV325_f4_harmony, value = "Sample")
+MV325_LateAVCvsearlyCTMarker <- FindMarkers(
+  MV325_f4_harmony_s,
+  ident.1         = "AVC25W",
+  ident.2         = "CT3W",
+  logfc.threshold = 0,
+  only.pos        = FALSE
+)
+write.csv(MV325_LateAVCvsearlyCTMarker, file = paths$late_vs_early)
+```
+
+```{r}
+# ============================================================
+#  Cross-Species Differential Expression Comparison
+#  Mouse (scRNA-seq markers) vs. Human (Proteomics / limma)
+#  Output: ortholog mapping, scatter plot, GO/KEGG/Reactome enrichment
+# ============================================================
+
+
+# 1. Packages ------------------------------------------------
+
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+
+cran_pkgs <- c("tidyverse", "ggrepel", "patchwork", "openxlsx", "homologene")
+bioc_pkgs <- c("clusterProfiler", "ReactomePA",
+               "org.Hs.eg.db", "org.Mm.eg.db", "enrichplot")
+
+for (p in cran_pkgs) {
+  if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+  library(p, character.only = TRUE)
+}
+for (p in bioc_pkgs) {
+  if (!requireNamespace(p, quietly = TRUE))
+    BiocManager::install(p, update = FALSE, ask = FALSE)
+  library(p, character.only = TRUE)
+}
+
+select <- dplyr::select  # prevent masking
+
+
+# 2. Paths ---------------------------------------------------
+
+base_dropbox <- "~"
+
+paths <- list(
+  mouse  = file.path(base_dropbox,
+                     "Project Autoimmune Valvular Carditis/gse221197",
+                     "MV325_ConditionMarker.csv"),
+  human  = file.path(base_dropbox,
+                     "Proteomics_RHVD/ARTICLE/Rscript/DAP_Results",
+                     "DAP_RHD_vs_Ctl_limma.csv"),
+  out    = file.path(base_dropbox,
+                     "Proteomics_RHVD/ARTICLE/Rscript/AVC_scRNAseq")
+)
+
+if (!dir.exists(paths$out)) dir.create(paths$out, recursive = TRUE)
+cat("Output directory     :", paths$out, "\n\n")
+
+# Helper: save a plot to both PDF and PNG in one call
+save_plot <- function(filename, plot, width, height, dpi = 300) {
+  ggsave(file.path(paths$out, paste0(filename, ".pdf")),
+         plot, width = width, height = height)
+  ggsave(file.path(paths$out, paste0(filename, ".png")),
+         plot, width = width, height = height, dpi = dpi)
+}
+
+
+# 3. Load & Tidy Data ----------------------------------------
+
+mouse_raw <- read.csv(paths$mouse, row.names = 1, check.names = FALSE)
+human_raw <- read.csv(paths$human, check.names = FALSE)
+
+mouse <- mouse_raw %>%
+  rownames_to_column("gene_mouse") %>%
+  dplyr::select(
+    gene_mouse,
+    logFC_mouse = avg_log2FC,
+    p_val_mouse = p_val,
+    p_adj_mouse = p_val_adj
+  ) %>%
+  filter(!is.na(logFC_mouse))
+
+human <- human_raw %>%
+  dplyr::rename(
+    gene_human  = Protein,
+    logFC_human = logFC,
+    p_adj_human = adj.P.Val,
+    p_val_human = P.Value
+  ) %>%
+  dplyr::select(gene_human, logFC_human, p_val_human, p_adj_human) %>%
+  filter(!is.na(logFC_human))
+
+cat("Mouse genes loaded   :", nrow(mouse), "\n")
+cat("Human proteins loaded:", nrow(human), "\n\n")
+
+
+# 4. Mouse → Human Ortholog Mapping -------------------------
+#
+# Strategy 1 (preferred): homologene — offline, NCBI HomoloGene DB
+#   taxid 10090 = mouse | 9606 = human
+# Strategy 2 (fallback):  case-insensitive gene name matching
+
+message("Mapping mouse -> human orthologs via homologene ...")
+
+orthologs <- tryCatch({
+  hom <- homologene::homologene(
+    genes  = mouse$gene_mouse,
+    inTax  = 10090,
+    outTax = 9606
+  ) %>%
+    dplyr::rename(
+      gene_mouse      = `10090`,
+      entrez_mouse    = `10090_ID`,
+      gene_human_orth = `9606`,
+      entrez_human    = `9606_ID`
+    ) %>%
+    filter(!is.na(gene_human_orth), gene_human_orth != "") %>%
+    distinct(gene_mouse, .keep_all = TRUE)
+
+  cat("Method: homologene  |  Orthologs found:", nrow(hom), "\n")
+  hom
+
+}, error = function(e) {
+  message("homologene failed: ", conditionMessage(e))
+  message("Falling back to direct case-insensitive name matching ...")
+
+  mouse_upper <- toupper(mouse$gene_mouse)
+  human_upper <- toupper(human$gene_human)
+  hit_idx     <- match(mouse_upper, human_upper)
+  matched     <- !is.na(hit_idx)
+
+  fb <- data.frame(
+    gene_mouse      = mouse$gene_mouse[matched],
+    entrez_mouse    = NA_character_,
+    gene_human_orth = human$gene_human[hit_idx[matched]],
+    entrez_human    = NA_character_,
+    stringsAsFactors = FALSE
+  ) %>%
+    distinct(gene_mouse, .keep_all = TRUE)
+
+  cat("Method: name match  |  Matches found:", nrow(fb), "\n")
+  fb
+})
+
+# Helper: look up Entrez IDs from gene symbols via org.Hs.eg.db
+get_entrez <- function(symbols) {
+  AnnotationDbi::select(
+    org.Hs.eg.db,
+    keys    = symbols,
+    columns = "ENTREZID",
+    keytype = "SYMBOL"
+  ) %>%
+    dplyr::rename(gene_human_orth = SYMBOL, entrez_human = ENTREZID) %>%
+    distinct(gene_human_orth, .keep_all = TRUE)
+}
+
+# Fill any missing Entrez IDs (covers both homologene and fallback paths)
+entrez_fill <- get_entrez(orthologs$gene_human_orth)
+
+orthologs <- orthologs %>%
+  dplyr::select(-any_of("entrez_human")) %>%
+  left_join(entrez_fill, by = "gene_human_orth")
+
+cat("Orthologs final      :", nrow(orthologs), "\n\n")
+
+
+# 5. Merge & Annotate Significance ---------------------------
+
+shared <- mouse %>%
+  inner_join(orthologs, by = "gene_mouse") %>%
+  inner_join(human, by = c("gene_human_orth" = "gene_human")) %>%
+  mutate(
+    sig_mouse = p_adj_mouse < 0.05,
+    sig_human = p_adj_human < 0.05,
+    sig_both  = sig_mouse & sig_human,
+    direction = case_when(
+      sig_both & logFC_mouse > 0 & logFC_human > 0 ~ "Up in both",
+      sig_both & logFC_mouse < 0 & logFC_human < 0 ~ "Down in both",
+      sig_both                                      ~ "Discordant",
+      TRUE                                          ~ "Not significant"
+    ),
+    label = ifelse(sig_both, gene_human_orth, NA_character_)
+  )
+
+cat("Shared features      :", nrow(shared), "\n")
+print(table(shared$direction))
+
+
+# 6. Scatter Plot --------------------------------------------
+
+pal <- c(
+  "Up in both"      = "#E63946",
+  "Down in both"    = "#457B9D",
+  "Discordant"      = "#F4A261",
+  "Not significant" = "grey70"
+)
+
+p_scatter <- ggplot(shared,
+                    aes(x = logFC_mouse, y = logFC_human,
+                        color = direction, label = label)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_point(aes(size = sig_both), alpha = 0.75) +
+  scale_size_manual(values = c(`TRUE` = 2.5, `FALSE` = 1.2), guide = "none") +
+  geom_text_repel(size = 3, max.overlaps = 20, seed = 42,
+                  segment.color = "grey50", fontface = "italic") +
+  scale_color_manual(values = pal) +
+  labs(
+    title    = "Cross-species comparison: Mouse AVC vs. Human RHD",
+    subtitle = paste0("n = ", nrow(shared), " shared orthologous features"),
+    x        = "Mouse avg_log2FC (AVC Condition Marker)",
+    y        = "Human logFC (RHD vs. Control)",
+    color    = NULL
+  ) +
+  theme_classic(base_size = 13) +
+  theme(
+    plot.title      = element_text(face = "bold"),
+    legend.position = "bottom"
+  )
+
+save_plot("cross_species_scatter", p_scatter, width = 7, height = 6)
+message("Scatter plot saved.")
+
+
+# 7. Gene Sets for Enrichment --------------------------------
+
+# Upregulated in both species (primary enrichment target)
+genes_up_both <- shared %>%
+  filter(sig_both, logFC_mouse > 0, logFC_human > 0) %>%
+  pull(entrez_human) %>%
+  as.character() %>%
+  na.omit() %>%
+  unique()
+
+# All shared orthologs as background universe
+bg_genes <- shared %>%
+  pull(entrez_human) %>%
+  as.character() %>%
+  na.omit() %>%
+  unique()
+
+cat("\nGenes up in both (enrichment input):", length(genes_up_both), "\n")
+cat("Background universe               :", length(bg_genes), "\n\n")
+
+
+# 8. Enrichment Analyses -------------------------------------
+
+enrich_params <- list(
+  gene          = genes_up_both,
+  universe      = bg_genes,
+  pAdjustMethod = "BH",
+  pvalueCutoff  = 0.05,
+  qvalueCutoff  = 0.20
+)
+
+ego <- enrichGO(
+  gene          = enrich_params$gene,
+  universe      = enrich_params$universe,
+  OrgDb         = org.Hs.eg.db,
+  ont           = "BP",
+  pAdjustMethod = enrich_params$pAdjustMethod,
+  pvalueCutoff  = enrich_params$pvalueCutoff,
+  qvalueCutoff  = enrich_params$qvalueCutoff,
+  readable      = TRUE
+)
+
+ekegg <- enrichKEGG(
+  gene          = enrich_params$gene,
+  universe      = enrich_params$universe,
+  organism      = "hsa",
+  pAdjustMethod = enrich_params$pAdjustMethod,
+  pvalueCutoff  = enrich_params$pvalueCutoff,
+  qvalueCutoff  = enrich_params$qvalueCutoff
+)
+
+ereactome <- ReactomePA::enrichPathway(
+  gene          = enrich_params$gene,
+  universe      = enrich_params$universe,
+  organism      = "human",
+  pAdjustMethod = enrich_params$pAdjustMethod,
+  pvalueCutoff  = enrich_params$pvalueCutoff,
+  qvalueCutoff  = enrich_params$qvalueCutoff,
+  readable      = TRUE
+)
+
+
+# 9. Enrichment Plots ----------------------------------------
+
+# Helper: save dotplot (+ optional emapplot) for any enrichResult
+save_enrichplots <- function(result, prefix, title,
+                             width_dot = 8, height_dot = 7,
+                             show_emap = FALSE) {
+  if (is.null(result) || nrow(result) == 0) {
+    message("No significant results for: ", prefix)
+    return(invisible(NULL))
+  }
+
+  p_dot <- dotplot(result, showCategory = 20, title = title) +
+    theme(axis.text.y = element_text(size = 9))
+  save_plot(paste0(prefix, "_dotplot"), p_dot, width_dot, height_dot)
+
+  if (show_emap) {
+    p_emap <- emapplot(pairwise_termsim(result), showCategory = 30)
+    save_plot(paste0(prefix, "_emapplot"), p_emap, width = 9, height = 8)
+  }
+
+  message(prefix, " plots saved.")
+}
+
+save_enrichplots(ego,       "GO_BP",    "GO Biological Process",
+                 height_dot = 8, show_emap = TRUE)
+save_enrichplots(ekegg,     "KEGG",     "KEGG Pathways")
+save_enrichplots(ereactome, "Reactome", "Reactome Pathways",
+                 show_emap = TRUE)
+
+
+# 10. Export Results to Excel --------------------------------
+
+wb <- createWorkbook()
+
+addWorksheet(wb, "Shared_features")
+writeData(wb, "Shared_features", shared %>% dplyr::select(-label))
+
+write_if_results <- function(wb, result, sheet_name) {
+  if (!is.null(result) && nrow(result) > 0) {
+    addWorksheet(wb, sheet_name)
+    writeData(wb, sheet_name, as.data.frame(result))
+  }
+}
+
+write_if_results(wb, ego,       "GO_BP")
+write_if_results(wb, ekegg,     "KEGG")
+write_if_results(wb, ereactome, "Reactome")
+
+xlsx_path <- file.path(paths$out, "cross_species_results.xlsx")
+saveWorkbook(wb, xlsx_path, overwrite = TRUE)
+
+
+# 11. Summary ------------------------------------------------
+
+output_files <- c(
+  "cross_species_scatter.pdf / .png",
+  "GO_BP_dotplot.pdf / .png",
+  "GO_BP_emapplot.pdf / .png",
+  "KEGG_dotplot.pdf / .png",
+  "Reactome_dotplot.pdf / .png",
+  "Reactome_emapplot.pdf / .png",
+  "cross_species_results.xlsx"
+)
+
+message("\nDone. Output directory: ", paths$out)
+message(paste0("  ", output_files, collapse = "\n"))
+```
+
+
+```{r}
+# ============================================================
+#  scGSVA Pathway Analysis: Cell-Type-Resolved GO Enrichment
+#  Mouse AVC scRNA-seq (GSE221197)
+# ============================================================
+
+
+# 1. Libraries -----------------------------------------------
+
+library(tidyverse)
+library(Seurat)
+library(patchwork)
+library(SCINA)
+library(cowplot)
+library(DoubletFinder)
+library(harmony)
+library(pheatmap)
+library(slingshot)
+library(GSVA)
+library(scGSVA)
+
+
+# 2. Paths ---------------------------------------------------
+
+base_dir <- "~/gse221197"
+gsva_dir <- file.path(base_dir, "scGSVA")
+
+if (!dir.exists(gsva_dir)) dir.create(gsva_dir, recursive = TRUE)
+
+# Helper: build consistent file paths for GSVA saves/loads
+gsva_path <- function(filename) file.path(gsva_dir, filename)
+
+
+# 3. Build GO Annotation (run once) -------------------------
+
+# NOTE: mmGO is reused for all per-cell-type scgsva() calls below.
+#       Build it once here rather than repeating inside each chunk.
+mmGO <- buildAnnot(
+  species  = "mouse",
+  keytype  = "SYMBOL",
+  anntype  = "GO",
+  builtin  = "BP"
+)
+
+
+# 4. Whole-Dataset GSVA --------------------------------------
+
+# Run scGSVA on the full harmony-integrated object
+MV325GSVA_GO <- scgsva(MV325_f4_harmony, mmGO)
+
+save(MV325GSVA_GO, file = gsva_path("MV325GSVA_GO"))
+# load(gsva_path("MV325GSVA_GO"))   # uncomment to reload
+
+
+# 5. Whole-Dataset Pathway Tests ----------------------------
+
+# 5a. Linear model by Condition
+LinGO_MV325 <- findPathway(MV325GSVA_GO, group = "Condition") %>%
+  filter(adj.P.Val < 0.05)
+write.csv(LinGO_MV325, file = gsva_path("LinGO_MV325.csv"))
+
+# 5b. Group-level test by Condition
+grpGO_MV325 <- sigPathway(MV325GSVA_GO, group = "Condition") %>%
+  filter(p.adj < 0.05)
+write.csv(grpGO_MV325, file = gsva_path("grpGO_MV325.csv"))
+
+# 5c. Group-level test by CellType
+grpGO_MV325_CellType <- sigPathway(MV325GSVA_GO, group = "CellType") %>%
+  filter(p.adj < 0.05)
+write.csv(grpGO_MV325_CellType, file = gsva_path("grpGO_MV325_CellType.csv"))
+
+
+# 6. Split Seurat Object by Cell Type -----------------------
+
+cell_types <- c("MF", "ML", "EC_1", "EC_2", "Macro",
+                "Tcell", "Bcell", "VIC_1", "VIC_2",
+                "VIC_3", "VIC_4", "VIC_5")
+
+# Named list of Seurat subsets: list$MF, list$ML, etc.
+subsets <- setNames(
+  lapply(cell_types, function(ct) {
+    subset(MV325_f4_harmony, subset = CellType == ct)
+  }),
+  cell_types
+)
+
+
+# 7. Per-Cell-Type scGSVA ------------------------------------
+
+# Run scgsva on each subset; store results in a named list
+gsva_results <- lapply(subsets, function(obj) scgsva(obj, mmGO))
+names(gsva_results) <- cell_types
+
+# Save each result object individually
+for (ct in cell_types) {
+  save(list = "gsva_results",  # save the whole list, or save per-object:
+       envir = list2env(setNames(list(gsva_results[[ct]]), ct)),
+       file  = gsva_path(paste0(ct, "GSVA_GO")))
+}
+
+# To save individual objects with their original names (e.g. MFGSVA_GO):
+for (ct in cell_types) {
+  obj_name <- paste0(ct, "GSVA_GO")
+  assign(obj_name, gsva_results[[ct]])
+  save(list = obj_name, file = gsva_path(obj_name))
+}
+
+
+# 8. Per-Cell-Type Pathway Tests ----------------------------
+#
+# Bugs fixed from original:
+#  - "grpGO_MV325" was overwritten by the CellType block; now separate names
+#  - grpK_MFGSVA_GO (typo) → grpGO_MFGSVA_GO for consistency
+#  - write.csv referenced grpGO_MFGSVA (wrong object); corrected
+#  - EC2GSVA was saved to file "MaGSVA", MaGSVA saved to "C3GSVA" (copy-paste
+#    errors); all save() filenames now match their object names
+
+run_pathway_tests <- function(gsva_obj, label, gsva_dir, group = "Condition") {
+
+  lin <- findPathway(gsva_obj, group = group) %>%
+    filter(adj.P.Val < 0.05)
+  write.csv(lin, file = file.path(gsva_dir, paste0("LinGO_", label, "GSVA.csv")))
+
+  grp <- sigPathway(gsva_obj, group = group) %>%
+    filter(p.adj < 0.05)
+  write.csv(grp, file = file.path(gsva_dir, paste0("grpGO_", label, "GSVA.csv")))
+
+  list(lin = lin, grp = grp)
+}
+
+pathway_results <- lapply(
+  setNames(cell_types, cell_types),
+  function(ct) run_pathway_tests(gsva_results[[ct]], ct, gsva_dir)
+)
+
+# Results accessible as:
+#   pathway_results$MF$lin   (linear model, filtered)
+#   pathway_results$MF$grp   (group test, filtered)
+
+
+# 9. Visualization: TGF-β Pathway Feature -------------------
+
+tgfb_feature <- "transforming.growth.factor.beta.receptor.activity"
+
+vlnPlot(MV325GSVA_GO,  features = tgfb_feature,
+        group_by = "CellType", split.by = "Condition", pt.size = 0.1)
+
+vlnPlot(MV325GSVA_GO,  features = tgfb_feature,
+        group_by = "Condition", split.by = "CellType", pt.size = 0)
+
+ridgePlot(MV325GSVA_GO, features = tgfb_feature,
+          group_by = "CellType", split.by = "Condition")
+
+vlnPlot(MV325GSVA_GO,  features = tgfb_feature,
+        group_by = "CellType", pt.size = 0.1)
+
+ridgePlot(MV325GSVA_GO, features = tgfb_feature,
+          group_by = "CellType")
+
+featurePlot(MV325GSVA_GO, features = tgfb_feature, reduction = "umap")
+
+
+# 10. Heatmaps -----------------------------------------------
+
+# Shared pathway features for heatmaps
+heatmap_features <- c(
+  "Glycosaminoglycan.biosynthesis...chondroitin.sulfate...dermatan.sulfate",
+  "ECM.receptor.interaction",
+  "Cell.adhesion.molecules",
+  "Vascular.smooth.muscle.contraction",
+  "Complement.and.coagulation.cascades",
+  "Cytokine.cytokine.receptor.interaction",
+  "Natural.killer.cell.mediated.cytotoxicity",
+  "Primary.immunodeficiency",
+  "Allograft.rejection",
+  "Graft.versus.host.disease",
+  "Renin.angiotensin.system",
+  "Notch.signaling.pathway",
+  "Phosphatidylinositol.signaling.system",
+  "JAK.STAT.signaling.pathway"
+)
+
+# Shared heatmap aesthetics
+heatmap_args <- list(
+  cluster_cols  = FALSE,
+  average       = TRUE,
+  fontsize_col  = 10,
+  fontsize_row  = 8,
+  features      = heatmap_features
+)
+
+# Heatmap by CellType
+do.call(Heatmap, c(list(MV325GSVA_GO, group_by = "CellType"), heatmap_args)) +
+  NoLegend()
+
+# Heatmap by Sample
+do.call(Heatmap, c(list(MV325GSVA_GO, group_by = "Sample"), heatmap_args)) +
+  NoLegend()
+
+# ============================================================
+#  scGSVA Visualization: Pathway Heatmaps & Feature Plots
+#  Mouse AVC scRNA-seq (GSE221197)
+# ============================================================
+
+
+# 1. Libraries -----------------------------------------------
+
+library(tidyverse)
+library(Seurat)
+library(scGSVA)
+library(ComplexHeatmap)
+library(circlize)
+
+
+# 2. Shared Settings -----------------------------------------
+
+out_dir <- "~/AVC_scRNAseq"
+
+# Pathways of interest (shared across all plots)
+features <- c(
+  "tissue.remodeling",
+  "response.to.transforming.growth.factor.beta",
+  "extracellular.matrix.organization",
+  "complement.activation..classical.pathway",
+  "hemostasis",
+  "regulation.of.platelet.activation",
+  "humoral.immune.response",
+  "activation.of.innate.immune.response",
+  "leukocyte.mediated.immunity",
+  "insulin.like.growth.factor.binding.protein.complex"
+)
+
+# Color palettes
+heatmap_colors <- colorRampPalette(
+  c("black", "darkblue", "blue", "#2bc36c", "#d4ef10", "yellow", "lightyellow")
+)(100)
+
+feature_colors <- c("lightblue", "#8B0000")
+
+
+# 3. Heatmaps ------------------------------------------------
+
+# 3a. ComplexHeatmap on raw matrix (cell-level, clustered)
+mat <- as.matrix(MV325GSVA_GO)[features, ]
+
+HM_raw <- Heatmap(
+  mat,
+  name                = "GSVA",
+  cluster_columns     = TRUE,
+  cluster_rows        = TRUE,
+  col                 = heatmap_colors,
+  column_names_gp     = grid::gpar(fontsize = 12),
+  row_names_gp        = grid::gpar(fontsize = 12),
+  show_heatmap_legend = FALSE
+)
+draw(HM_raw)
+
+# 3b. scGSVA Heatmap averaged by CellType
+HM_celltype <- Heatmap(
+  MV325GSVA_GO,
+  group_by     = "CellType",
+  cluster_cols = TRUE,
+  cluster_rows = TRUE,
+  average      = TRUE,
+  fontsize_col = 12,
+  fontsize_row = 12,
+  color        = heatmap_colors,
+  features     = features
+) + NoLegend()
+
+HM_celltype
+
+# Save CellType heatmap
+pdf(file.path(out_dir, "Heatmap_topscGSVA.pdf"), width = 8, height = 6)
+draw(HM_celltype)
+dev.off()
+
+
+# 4. Feature Plots: IGF-Binding Protein Complex --------------
+
+igf_feature <- "insulin.like.growth.factor.binding.protein.complex"
+
+# Violin: by CellType, split by Condition
+vlnPlot(MV325GSVA_GO, features = igf_feature,
+        group_by = "CellType", split.by = "Condition", pt.size = 0.1)
+
+# Violin: by Condition, split by CellType
+vlnPlot(MV325GSVA_GO, features = igf_feature,
+        group_by = "Condition", split.by = "CellType", pt.size = 0)
+
+# Ridge: by CellType, split by Condition
+ridgePlot(MV325GSVA_GO, features = igf_feature,
+          group_by = "CellType", split.by = "Condition", rug = FALSE)
+
+# Violin: by CellType only (no split)
+vlnPlot(MV325GSVA_GO, features = igf_feature,
+        group_by = "CellType", pt.size = 0.1)
+
+# Ridge: by CellType only (no split)
+ridgePlot(MV325GSVA_GO, features = igf_feature,
+          group_by = "CellType", rug = FALSE)
+
+# UMAP feature plot
+FP <- featurePlot(MV325GSVA_GO, features = igf_feature,
+                  reduction = "umap", color = feature_colors, pt.size = 0.1)
+FP
+
+```
+
