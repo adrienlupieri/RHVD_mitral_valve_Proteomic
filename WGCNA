@@ -1,0 +1,737 @@
+# =============================================================================
+# WGCNA Proteomics Analysis - RHVD
+# Corrected Script
+
+
+library(WGCNA)
+options(stringsAsFactors = FALSE)
+enableWGCNAThreads()
+
+setwd("~/WGCNA")
+
+# =============================================================================
+# 1. Load Data
+# =============================================================================
+
+RhvdData <- read.csv(
+  "~/WGCNA/RHVDscaled.csv"
+)
+dim(RhvdData)
+
+annot <- read.csv(
+  "~/WGCNA/GeneAnnotation.csv"
+)
+
+# Transpose: rows = samples, cols = proteins
+# explicitly exclude the Gene_name column by name, not position,
+#          to guard against column order changes.
+datExpr0 <- as.data.frame(t(RhvdData[, -which(names(RhvdData) == "Gene_name")]))
+names(datExpr0)    <- RhvdData$Gene_name
+rownames(datExpr0) <- names(RhvdData)[-which(names(RhvdData) == "Gene_name")]
+
+sampleTree <- hclust(dist(datExpr0), method = "average")
+sizeGrWindow(12, 9)
+par(cex = 0.6, mar = c(0, 4, 2, 0))
+plot(sampleTree, main = "Sample clustering to detect outliers", sub = "",
+     xlab = "", cex.lab = 1.5, cex.axis = 1.5, cex.main = 2)
+
+# =============================================================================
+# 2. Cluster Samples
+# =============================================================================
+
+clust <- cutreeStatic(sampleTree, cutHeight = 20, minSize = 1)
+table(clust)
+
+datExprC1 <- datExpr0[clust == 1, ]
+datExprC2 <- datExpr0[clust == 2, ]
+datExprC3 <- datExpr0[clust == 3, ]
+
+# Use all samples for main analysis (adjust if outlier removal needed)
+datExpr <- datExpr0
+
+nGenes   <- ncol(datExpr)
+nSamples <- nrow(datExpr)
+
+# =============================================================================
+# 3. Soft Threshold Selection
+# =============================================================================
+
+# use a single consistent power vector for both pickSoftThreshold and plots
+powers <- c(1:10, seq(12, 20, by = 2))
+
+disableWGCNAThreads()
+
+SThr <- pickSoftThreshold(
+  datExpr,
+  powerVector  = powers,
+  RsquaredCut  = 0.85,
+  verbose      = 5
+)
+
+# Optionally re-enable for downstream steps like TOMsimilarity
+enableWGCNAThreads()
+
+sizeGrWindow(9, 5)
+par(mfrow = c(1, 2))
+cex1 <- 0.9
+
+#  added axis labels to soft-threshold diagnostic plots
+plot(SThr$fitIndices[, 1],
+     -sign(SThr$fitIndices[, 3]) * SThr$fitIndices[, 2],
+     xlab = "Soft Threshold (power)",
+     ylab = "Scale Free Topology Model Fit, signed R^2",
+     type = "n",
+     main = "Scale independence")
+text(SThr$fitIndices[, 1],
+     -sign(SThr$fitIndices[, 3]) * SThr$fitIndices[, 2],
+     labels = powers, cex = cex1, col = "red")
+abline(h = 0.85, col = "red")
+
+plot(SThr$fitIndices[, 1],
+     SThr$fitIndices[, 5],
+     xlab = "Soft Threshold (power)",
+     ylab = "Mean Connectivity",
+     type = "n",
+     main = "Mean connectivity")
+text(SThr$fitIndices[, 1],
+     SThr$fitIndices[, 5],
+     labels = powers, cex = cex1, col = "red")
+
+# =============================================================================
+# 4. Network Construction & Module Detection (no cutHeight filter)
+# =============================================================================
+
+Adj <- adjacency(datExpr, type = "unsigned", power = 6)
+
+TOM     <- TOMsimilarity(Adj)
+dissTOM <- 1 - TOM
+geneTree <- hclust(as.dist(dissTOM), method = "average")
+plot(geneTree, labels = FALSE, hang = 0.04,
+     main = "Gene clustering on TOM-based dissimilarity")
+
+dynamicMods   <- cutreeDynamic(geneTree, method = "hybrid", distM = dissTOM,
+                               cutHeight = NULL, minClusterSize = 30,
+                               pamRespectsDendro = FALSE)
+table(dynamicMods)
+
+dynamicColors <- labels2colors(dynamicMods)
+table(dynamicColors)
+
+plotDendroAndColors(geneTree, dynamicColors, "Dynamic Tree Cut",
+                    dendroLabels = FALSE, hang = 0.03,
+                    addGuide = FALSE,
+                    main = "Gene dendrogram and module colors")
+
+MEList <- moduleEigengenes(datExpr, colors = dynamicColors)
+MEs    <- MEList$eigengenes
+MEDiss <- 1 - cor(MEs)
+METree <- hclust(as.dist(MEDiss), method = "average")
+plot(METree, main = "Clustering of module eigengenes")
+
+# =============================================================================
+# 5. Network Heatmap (all proteins)
+# =============================================================================
+
+dissTOM_HM <- dissTOM
+plotTOM_HM  <- dissTOM_HM^7
+diag(plotTOM_HM) <- NA
+
+sizeGrWindow(9, 9)
+TOMplot(plotTOM_HM, geneTree, dynamicColors,
+        main = "Network heatmap plot, all genes")
+
+# =============================================================================
+# 6. Module–Trait Relationships (categorical traits)
+# =============================================================================
+
+datTraits <- read.csv(
+  "~WGCNA/ClinicalTraits_RHVD.csv"
+)
+dim(datTraits)
+
+nGenes   <- ncol(datExpr)
+nSamples <- nrow(datExpr)
+
+MEs0   <- moduleEigengenes(datExpr, dynamicColors)$eigengenes
+MEs    <- orderMEs(MEs0)
+
+moduleTraitCor    <- cor(MEs, datTraits, use = "p")
+moduleTraitPvalue <- corPvalueStudent(moduleTraitCor, nSamples)
+
+textMatrix <- paste(signif(moduleTraitCor, 2), "\n(",
+                    signif(moduleTraitPvalue, 1), ")", sep = "")
+dim(textMatrix) <- dim(moduleTraitCor)
+
+sizeGrWindow(10, 8)
+par(mar = c(6, 8.8, 3, 2.2))
+labeledHeatmap(Matrix       = moduleTraitCor,
+               xLabels      = names(datTraits),
+               yLabels      = names(MEs),
+               ySymbols     = names(MEs),
+               colorLabels  = FALSE,
+               colors       = blueWhiteRed(50),
+               textMatrix   = textMatrix,
+               setStdMargins = FALSE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               main         = "Module-trait relationships")
+
+# =============================================================================
+# 7. Module–Numerical Trait Relationships
+# =============================================================================
+
+datNumTraits <- read.csv(
+  "~WGCNA/ClinicalNumTraits_RHVD.csv"
+)
+dim(datNumTraits)
+
+# remove Name column immediately after loading, before any cor() call
+datNumTraits <- datNumTraits[, !(names(datNumTraits) %in% "Name")]
+
+nGenes   <- ncol(datExpr)
+nSamples <- nrow(datExpr)
+
+MEs0   <- moduleEigengenes(datExpr, dynamicColors)$eigengenes
+MEs    <- orderMEs(MEs0)
+
+moduleNumTraitCor    <- cor(MEs, datNumTraits, use = "p")
+moduleNumTraitPvalue <- corPvalueStudent(moduleNumTraitCor, nSamples)
+
+textMatrix <- paste(signif(moduleNumTraitCor, 2), "\n(",
+                    signif(moduleNumTraitPvalue, 1), ")", sep = "")
+dim(textMatrix) <- dim(moduleNumTraitCor)
+
+labeledHeatmap(Matrix       = moduleNumTraitCor,
+               xLabels      = names(datNumTraits),
+               yLabels      = names(MEs),
+               ySymbols     = names(MEs),
+               colorLabels  = FALSE,
+               colors       = blueWhiteRed(50),
+               textMatrix   = textMatrix,
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               main         = "Module-Numerical trait relationships")
+
+# =============================================================================
+# 8. Eigengene Networks
+# =============================================================================
+
+MEs <- moduleEigengenes(datExpr, dynamicColors)$eigengenes
+plotEigengeneNetworks(MEs, "", marDendro = c(0, 1, 1, 1),
+                      marHeatmap = c(3, 4, 1, 2), cex.lab = 0.8,
+                      xLabelsAngle = 90)
+
+# Isolate individual traits
+Age                       <- as.data.frame(datTraits$Age);                       names(Age)                       <- "Age"
+Mitral_valve_area         <- as.data.frame(datTraits$Mitral_valve_area);         names(Mitral_valve_area)         <- "Mitral_valve_area"
+Body_surface              <- as.data.frame(datTraits$Body_surface);              names(Body_surface)              <- "Body_surface"
+Left_ventricle_in_diastole <- as.data.frame(datTraits$Left_ventricle_in_diastole); names(Left_ventricle_in_diastole) <- "Left_ventricle_in_diastole"
+Left_ventricle_in_systole  <- as.data.frame(datTraits$Left_ventricle_in_systole);  names(Left_ventricle_in_systole)  <- "Left_ventricle_in_systole"
+Systolic_blood_pressure   <- as.data.frame(datTraits$Systolic_blood_pressure);  names(Systolic_blood_pressure)   <- "Systolic_blood_pressure"
+Medium_gradient           <- as.data.frame(datTraits$Medium_gradient);          names(Medium_gradient)           <- "Medium_gradient"
+Maximum_gradient          <- as.data.frame(datTraits$Maximum_gradient);         names(Maximum_gradient)          <- "Maximum_gradient"
+Restenosis                <- as.data.frame(datTraits$Restenosis);               names(Restenosis)                <- "Restenosis"
+Previous_mitral_valvuloplasty <- as.data.frame(datTraits$Previous_mitral_valvuloplasty); names(Previous_mitral_valvuloplasty) <- "Previous_mitral_valvuloplasty"
+
+MET   <- orderMEs(cbind(MEs, Mitral_valve_area))
+METR  <- orderMEs(cbind(Age, Body_surface, Left_ventricle_in_diastole,
+                         Left_ventricle_in_systole, Systolic_blood_pressure,
+                         Medium_gradient, Maximum_gradient, Mitral_valve_area,
+                         Restenosis, Previous_mitral_valvuloplasty))
+METRN <- orderMEs(cbind(Age, Body_surface, Left_ventricle_in_diastole,
+                         Left_ventricle_in_systole, Systolic_blood_pressure,
+                         Medium_gradient, Maximum_gradient, Mitral_valve_area))
+METT  <- orderMEs(cbind(MEs, Mitral_valve_area, Age, Body_surface,
+                         Left_ventricle_in_diastole, Left_ventricle_in_systole,
+                         Systolic_blood_pressure, Medium_gradient, Maximum_gradient))
+
+sizeGrWindow(5, 7.5)
+par(cex = 0.9)
+plotEigengeneNetworks(MET,   "", plotDendrograms = FALSE, plotHeatmaps = TRUE,
+                      marDendro = c(0,1,1,1), marHeatmap = c(10,10,1,2),
+                      cex.lab = 0.8, xLabelsAngle = 90)
+plotEigengeneNetworks(METRN, "", plotDendrograms = FALSE, plotHeatmaps = TRUE,
+                      marDendro = c(0,1,1,1), marHeatmap = c(10,10,1,2),
+                      cex.lab = 0.8, xLabelsAngle = 90)
+plotEigengeneNetworks(METR,  "", plotDendrograms = FALSE, plotHeatmaps = TRUE,
+                      marDendro = c(0,1,1,1), marHeatmap = c(10,10,1,2),
+                      cex.lab = 0.8, xLabelsAngle = 90)
+plotEigengeneNetworks(METT,  "", plotDendrograms = FALSE, plotHeatmaps = TRUE,
+                      marDendro = c(0,1,1,1), marHeatmap = c(10,10,1,2),
+                      cex.lab = 0.8, xLabelsAngle = 90)
+
+# =============================================================================
+# 9. Clinical Trait Correlation Heatmap
+# =============================================================================
+
+# define highContrastColors here so it is available for all downstream uses
+highContrastColors <- colorRampPalette(
+  c("black", "darkblue", "#2bc36c", "#2cc928", "yellow")
+)(100)
+
+moduleNumClinTraitCor    <- cor(datNumTraits, datNumTraits, use = "p")
+moduleNumClinTraitPvalue <- corPvalueStudent(moduleNumClinTraitCor, nSamples)
+
+textMatrixCli <- paste(signif(moduleNumClinTraitCor, 2), "\n(",
+                       signif(moduleNumClinTraitPvalue, 1), ")", sep = "")
+dim(textMatrixCli) <- dim(moduleNumClinTraitCor)
+
+labeledHeatmap(Matrix       = moduleNumClinTraitCor,
+               xLabels      = names(datNumTraits),
+               yLabels      = names(datNumTraits),
+               ySymbols     = names(datNumTraits),
+               colorLabels  = FALSE,
+               colors       = blueWhiteRed(50),
+               textMatrix   = textMatrixCli,
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               main         = "Clinical Numerical trait relationships")
+
+# Hierarchical clustering of traits
+distMatrix   <- as.dist(1 - moduleNumClinTraitCor)
+hc           <- hclust(distMatrix, method = "average")
+traitOrder   <- hc$order
+orderedTraits <- names(datNumTraits)[traitOrder]
+
+plot(hc, labels = names(datNumTraits),
+     main = "Hierarchical Clustering of Clinical Traits")
+
+labeledHeatmap(Matrix       = moduleNumClinTraitCor[traitOrder, traitOrder],
+               xLabels      = orderedTraits,
+               yLabels      = orderedTraits,
+               ySymbols     = orderedTraits,
+               colorLabels  = FALSE,
+               colors       = blueWhiteRed(100),
+               textMatrix   = textMatrixCli[traitOrder, traitOrder],
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               main         = "Clustered Clinical Numerical Trait Relationships")
+
+labeledHeatmap(Matrix       = moduleNumClinTraitCor[traitOrder, traitOrder],
+               xLabels      = orderedTraits,
+               yLabels      = orderedTraits,
+               ySymbols     = orderedTraits,
+               colorLabels  = FALSE,
+               colors       = highContrastColors,
+               textMatrix   = textMatrixCli[traitOrder, traitOrder],
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               main         = "Clustered Clinical Numerical Trait Relationships")
+
+
+blankLabels <- rep("", length(traitOrder))
+
+labeledHeatmap(Matrix       = moduleNumClinTraitCor[traitOrder, traitOrder],
+               xLabels      = blankLabels,
+               yLabels      = blankLabels,
+               ySymbols     = blankLabels,
+               colorLabels  = FALSE,
+               colors       = highContrastColors,
+               textMatrix   = NULL,
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               main         = "")
+
+
+setwd("~WGCNA")
+
+tiff(filename    = "Clustered_Clinical_Trait_Heatmap_customColor_Label.tif",
+     width = 8, height = 8, units = "in",
+     compression = "none", bg = "white", res = 300, antialias = "default")
+labeledHeatmap(Matrix       = moduleNumClinTraitCor[traitOrder, traitOrder],
+               xLabels      = orderedTraits,
+               yLabels      = orderedTraits,
+               ySymbols     = orderedTraits,
+               colorLabels  = FALSE,
+               colors       = highContrastColors,
+               textMatrix   = textMatrixCli[traitOrder, traitOrder],
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               main         = "")
+dev.off()
+
+setwd("~WGCNA")
+
+brightness_threshold <- 0.4
+
+text_colors <- ifelse(
+  abs(moduleNumClinTraitCor[traitOrder, traitOrder]) > brightness_threshold,
+  "white", "black"
+)
+
+pdf(file = "Clustered_Clinical_Trait_Heatmap_customColor_Label.pdf",
+    width = 8, height = 8)
+labeledHeatmap(Matrix         = moduleNumClinTraitCor[traitOrder, traitOrder],
+               xLabels        = orderedTraits,
+               yLabels        = orderedTraits,
+               ySymbols       = orderedTraits,
+               colorLabels    = FALSE,
+               colors         = highContrastColors,
+               textMatrix     = textMatrixCli[traitOrder, traitOrder],
+               setStdMargins  = TRUE,
+               cex.text       = 0.5,
+               zlim           = c(-1, 1),
+               textAdj        = c(0.5, 0.5),
+               textColor      = text_colors,
+               main           = "")
+dev.off()
+
+# =============================================================================
+# 10. Degree_MR / MV_area vs All Clinical Traits Submatrix
+# =============================================================================
+
+rowsOfInterest <- c("Degree_MR", "MV_area")
+
+corSubmatrix  <- moduleNumClinTraitCor[rowsOfInterest, ]
+pvalSubmatrix <- moduleNumClinTraitPvalue[rowsOfInterest, ]
+
+textSubmatrix <- paste(signif(corSubmatrix, 2), "\n(",
+                       signif(pvalSubmatrix, 1), ")", sep = "")
+dim(textSubmatrix) <- dim(corSubmatrix)
+
+labeledHeatmap(Matrix       = corSubmatrix,
+               xLabels      = colnames(corSubmatrix),
+               yLabels      = rowsOfInterest,
+               ySymbols     = rowsOfInterest,
+               colorLabels  = FALSE,
+               colors       = blueWhiteRed(50),
+               textMatrix   = textSubmatrix,
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               main         = "Correlation of Degree_MR and MV_area with Other Traits")
+
+# Reorder columns by ascending mean correlation
+colOrder      <- order(colMeans(corSubmatrix, na.rm = TRUE))
+corSubmatrix  <- corSubmatrix[, colOrder]
+pvalSubmatrix <- pvalSubmatrix[, colOrder]
+
+textSubmatrix <- paste(signif(corSubmatrix, 2), "\n(",
+                       signif(pvalSubmatrix, 1), ")", sep = "")
+dim(textSubmatrix) <- dim(corSubmatrix)
+
+labeledHeatmap(Matrix       = corSubmatrix,
+               xLabels      = colnames(corSubmatrix),
+               yLabels      = rowsOfInterest,
+               ySymbols     = rowsOfInterest,
+               colorLabels  = FALSE,
+               colors       = highContrastColors,
+               textMatrix   = textSubmatrix,
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1))
+
+labeledHeatmap(Matrix       = corSubmatrix,
+               xLabels      = colnames(corSubmatrix),
+               yLabels      = rowsOfInterest,
+               ySymbols     = rowsOfInterest,
+               colorLabels  = FALSE,
+               colors       = highContrastColors,
+               textMatrix   = NULL,
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               xLabelsAngle = 90)
+
+# tiff export 
+tiff(filename    = "MR_MS__Clinical_Trait_Heatmap_customColor_empty box.tif",
+     width = 6.5, height = 4, units = "in",
+     compression = "none", bg = "white", res = 300, antialias = "default")
+labeledHeatmap(Matrix       = corSubmatrix,
+               xLabels      = colnames(corSubmatrix),
+               yLabels      = rowsOfInterest,
+               ySymbols     = rowsOfInterest,
+               colorLabels  = FALSE,
+               colors       = highContrastColors,
+               textMatrix   = NULL,
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               xLabelsAngle = 90)
+dev.off()
+
+# =============================================================================
+# 11. Module Protein Export — No CutHeight Filter
+# =============================================================================
+
+moduleColors <- dynamicColors
+
+# Derive module list dynamically so no module is ever accidentally omitted
+all_modules <- sort(unique(dynamicColors))
+cat("Modules to export (no cutHeight):", paste(all_modules, collapse = ", "), "\n")
+
+for (mod_color in all_modules) {
+  inModule  <- moduleColors == mod_color
+  modProbes <- names(datExpr)[inModule]
+  modTOM    <- TOM[inModule, inModule]
+  dimnames(modTOM) <- list(modProbes, modProbes)
+
+  vis <- exportNetworkToVisANT(
+    modTOM,
+    file         = paste0("VisANTInput-", mod_color, ".txt"),
+    weighted     = TRUE,
+    threshold    = 0,
+    probeToGene  = data.frame(annot$Gene_name, annot$gene_symbol)
+  )
+  write.csv(vis, file = paste0(mod_color, ".csv"))
+
+  nTop   <- 50
+  IMConn <- softConnectivity(datExpr[, modProbes])
+  top    <- (rank(-IMConn) <= nTop)
+
+  vis <- exportNetworkToVisANT(
+    modTOM[top, top],
+    file        = paste0("VisANTInput-", mod_color, "-top50.txt"),
+    weighted    = TRUE,
+    threshold   = 0,
+    probeToGene = data.frame(annot$Gene_name, annot$gene_symbol)
+  )
+  write.csv(vis, file = paste0("T50", mod_color, ".csv"))
+}
+
+# =============================================================================
+# 12. Gene–Trait Significance for Green Module (no cutHeight)
+# =============================================================================
+
+moduleColors <- dynamicColors
+Medium_gradient <- as.data.frame(datTraits$Medium_gradient)
+names(Medium_gradient) <- "Medium_gradient"
+
+modNames             <- substring(names(MEs), 3)
+geneModuleMembership <- as.data.frame(cor(datExpr, MEs, use = "p"))
+MMPvalue             <- as.data.frame(corPvalueStudent(as.matrix(geneModuleMembership), nSamples))
+names(geneModuleMembership) <- paste0("MM", modNames)
+names(MMPvalue)             <- paste0("p.MM", modNames)
+
+write.csv(MMPvalue, file = "MMPvalue.csv")
+
+geneTraitSignificance <- as.data.frame(cor(datExpr, Medium_gradient, use = "p"))
+GSPvalue              <- as.data.frame(corPvalueStudent(as.matrix(geneTraitSignificance), nSamples))
+names(geneTraitSignificance) <- paste0("GS.", names(Medium_gradient))
+names(GSPvalue)              <- paste0("p.GS.", names(Medium_gradient))
+
+module     <- "green"
+column     <- match(module, modNames)
+moduleGenes <- moduleColors == module
+
+sizeGrWindow(7, 7)
+par(mfrow = c(1, 1))
+verboseScatterplot(
+  abs(geneModuleMembership[moduleGenes, column]),
+  abs(geneTraitSignificance[moduleGenes, 1]),
+  xlab = paste("Module Membership in", module, "module"),
+  ylab = "Protein significance for Medium_gradient",
+  main = "Module membership vs. protein significance\n",
+  cex.main = 1.2, cex.lab = 1.2, cex.axis = 1.2, col = module
+)
+
+probes       <- names(datExpr)
+probes2annot <- match(probes, annot$substanceBXH)
+sum(is.na(probes2annot))  # should be 0
+
+GreenInfo <- data.frame(
+  substanceBXH       = probes,
+  geneSymbol         = annot$gene_symbol[probes2annot],
+  moduleColor        = moduleColors,
+  geneTraitSignificance,
+  GSPvalue
+)
+modOrder <- order(-abs(cor(MEs, Medium_gradient, use = "p")))
+for (mod in seq_len(ncol(geneModuleMembership))) {
+  oldNames  <- names(GreenInfo)
+  GreenInfo <- data.frame(GreenInfo,
+                          geneModuleMembership[, modOrder[mod]],
+                          MMPvalue[, modOrder[mod]])
+  names(GreenInfo) <- c(oldNames,
+                         paste0("MM.",   modNames[modOrder[mod]]),
+                         paste0("p.MM.", modNames[modOrder[mod]]))
+}
+geneOrder <- order(GreenInfo$moduleColor, -abs(GreenInfo$GS.Medium_gradient))
+geneInfo  <- GreenInfo[geneOrder, ]
+write.csv(geneInfo, file = "Mod_Green_ProtInfo_Medium_gradient.csv")
+
+# =============================================================================
+# 13. CutHeight = 0.99, minSize = 15  (CO filter)
+# =============================================================================
+
+dynamicModsCO   <- cutreeDynamic(geneTree, method = "hybrid", distM = dissTOM,
+                                 cutHeight = 0.99, minClusterSize = 15)
+table(dynamicModsCO)
+dynamicColorsCO <- labels2colors(dynamicModsCO)
+table(dynamicColorsCO)
+
+dynamicColorsCO <- as.character(dynamicColorsCO)
+dynamicModsCO   <- as.character(dynamicModsCO)
+
+sizeGrWindow(10, 5)
+plotDendroAndColors(geneTree,
+                    colors       = data.frame(dynamicColors, dynamicColorsCO),
+                    dendroLabels = FALSE,
+                    abHeight     = 0.99,
+                    main         = "Gene dendrogram and module colors")
+
+MEListCO <- moduleEigengenes(datExpr, colors = dynamicColorsCO)
+MEsCO    <- MEListCO$eigengenes
+MEDissCO <- 1 - cor(MEsCO)
+METreeCO <- hclust(as.dist(MEDissCO), method = "average")
+plot(METreeCO, main = "Clustering of module eigengenes (CO)")
+
+# Network heatmap for CO modules
+dissTOM_HM        <- dissTOM
+plotTOM_HM        <- dissTOM_HM^7
+diag(plotTOM_HM)  <- NA
+
+sizeGrWindow(9, 9)
+TOMplot(plotTOM_HM, geneTree, dynamicColorsCO, dynamicColorsCO,
+        main = "Network heatmap plot (cutHeight=0.99)")
+
+# tiff 
+tiff(filename    = "WGCNA_Heatmap_099.tif",
+     width = 5, height = 5, units = "in",
+     compression = "none", bg = "white", res = 300, antialias = "default")
+TOMplot(plotTOM_HM, geneTree, dynamicColorsCO, dynamicColorsCO, main = "WGCNA")
+dev.off()
+
+# --- CO: Module–Trait Relationships ---
+datTraits <- read.csv(
+  "~WGCNA/ClinicalTraits_RHVD.csv"
+)
+
+nGenes   <- ncol(datExpr)
+nSamples <- nrow(datExpr)
+
+MEs0   <- moduleEigengenes(datExpr, dynamicColorsCO)$eigengenes
+MEs    <- orderMEs(MEs0)
+
+moduleTraitCor    <- cor(MEs, datTraits, use = "p")
+moduleTraitPvalue <- corPvalueStudent(moduleTraitCor, nSamples)
+
+textMatrix <- paste(signif(moduleTraitCor, 2), "\n(",
+                    signif(moduleTraitPvalue, 1), ")", sep = "")
+dim(textMatrix) <- dim(moduleTraitCor)
+
+sizeGrWindow(16, 12)
+par(mar = c(10, 12, 2, 1))
+labeledHeatmap(Matrix       = moduleTraitCor,
+               xLabels      = names(datTraits),
+               yLabels      = names(MEs),
+               ySymbols     = names(MEs),
+               colorLabels  = FALSE,
+               colors       = blueWhiteRed(50),
+               textMatrix   = textMatrix,
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               main         = "Module-trait relationships (CO)")
+
+# --- CO: Module–Numerical Trait Relationships ---
+datNumTraits <- read.csv(
+  "~WGCNA/ClinicalNumTraits_RHVD.csv"
+)
+datNumTraits <- datNumTraits[, !(names(datNumTraits) %in% "Name")]  # FIX #5
+
+nGenes   <- ncol(datExpr)
+nSamples <- nrow(datExpr)
+
+MEs0   <- moduleEigengenes(datExpr, dynamicColorsCO)$eigengenes
+MEs    <- orderMEs(MEs0)
+
+moduleNumTraitCor    <- cor(MEs, datNumTraits, use = "p")
+moduleNumTraitPvalue <- corPvalueStudent(moduleNumTraitCor, nSamples)
+
+textMatrix <- paste(signif(moduleNumTraitCor, 2), "\n(",
+                    signif(moduleNumTraitPvalue, 1), ")", sep = "")
+dim(textMatrix) <- dim(moduleNumTraitCor)
+
+highContrastColors3 <- colorRampPalette(
+  c("darkblue", "blue", "#2cc928", "#DEE619", "yellow")
+)(100)
+
+labeledHeatmap(Matrix       = moduleNumTraitCor,
+               xLabels      = names(datNumTraits),
+               yLabels      = names(MEs),
+               ySymbols     = names(MEs),
+               colorLabels  = FALSE,
+               colors       = highContrastColors3,
+               textMatrix   = textMatrix,
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               main         = "Module-Numerical trait relationships (CO)")
+
+tiff(filename    = "WGCNA_Heatmap_ModTrait.tif",
+     width = 10, height = 6, units = "in",
+     compression = "none", bg = "white", res = 300, antialias = "default")
+labeledHeatmap(Matrix       = moduleNumTraitCor,
+               xLabels      = names(datNumTraits),
+               yLabels      = names(MEs),
+               ySymbols     = names(MEs),
+               colorLabels  = FALSE,
+               colors       = highContrastColors3,
+               textMatrix   = textMatrix,
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               main         = "Module-Numerical trait relationships")
+dev.off()
+
+# --- CO: Mean_gradient single-column heatmap ---
+Mean_gradient <- as.data.frame(datNumTraits$Mean_gradient)
+names(Mean_gradient) <- "Mean_gradient"
+
+corSubmatrix  <- moduleNumTraitCor[, "Mean_gradient", drop = FALSE]
+pvalSubmatrix <- moduleNumTraitPvalue[, "Mean_gradient", drop = FALSE]
+
+rowOrder      <- order(corSubmatrix[, 1], decreasing = FALSE)
+corSubmatrix  <- corSubmatrix[rowOrder, , drop = FALSE]
+pvalSubmatrix <- pvalSubmatrix[rowOrder, , drop = FALSE]
+
+textSubmatrix <- paste(signif(corSubmatrix, 2), "\n(",
+                       signif(pvalSubmatrix, 1), ")", sep = "")
+dim(textSubmatrix) <- dim(corSubmatrix)
+
+labeledHeatmap(Matrix       = corSubmatrix,
+               xLabels      = "Mean_gradient",
+               yLabels      = rownames(corSubmatrix),
+               ySymbols     = rownames(corSubmatrix),
+               colorLabels  = FALSE,
+               colors       = highContrastColors3,
+               textMatrix   = textSubmatrix,
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               main         = "Module-Mean_gradient relationship (sorted)")
+
+labeledHeatmap(Matrix       = corSubmatrix,
+               xLabels      = "Mean_gradient",
+               yLabels      = rownames(corSubmatrix),
+               ySymbols     = rownames(corSubmatrix),
+               colorLabels  = FALSE,
+               colors       = highContrastColors3,
+               textMatrix   = NULL,
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               xLabelsAngle = 90)
+
+tiff(filename    = "WGCNA_Heatmap_MG.tif",
+     width = 3.8, height = 10, units = "in",
+     compression = "none", bg = "white", res = 300, antialias = "default")
+labeledHeatmap(Matrix       = corSubmatrix,
+               xLabels      = "Mean_gradient",
+               yLabels      = rownames(corSubmatrix),
+               ySymbols     = rownames(corSubmatrix),
+               colorLabels  = FALSE,
+               colors       = highContrastColors3,
+               textMatrix   = NULL,
+               setStdMargins = TRUE,
+               cex.text     = 0.5,
+               zlim         = c(-1, 1),
+               xLabelsAngle = 90)
+dev.off()
